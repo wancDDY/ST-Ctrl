@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import com.tavern.app.console.theme.AppAlpha
 import com.tavern.app.console.theme.LocalAppColors
+import com.tavern.app.console.theme.rememberHaptics
 
 /**
  * Tab row for console pages that switch between sibling views. One shared
@@ -30,6 +31,7 @@ fun ConsoleTabRow(
 ) {
     val accent = LocalAppColors.current.accent
     val onBackground = MaterialTheme.colorScheme.onBackground
+    val haptics = rememberHaptics()
     TabRow(
         selectedTabIndex = selectedIndex,
         containerColor = Color.Transparent,
@@ -40,7 +42,12 @@ fun ConsoleTabRow(
         titles.forEachIndexed { index, title ->
             Tab(
                 selected = selectedIndex == index,
-                onClick = { onSelect(index) },
+                onClick = {
+                    // Only a move ticks. The callback still runs on a re-tap so a page that uses
+                    // it to reload keeps working, but the hand gets no confirmation for a no-op.
+                    if (index != selectedIndex) haptics.select()
+                    onSelect(index)
+                },
                 text = {
                     Text(
                         title,

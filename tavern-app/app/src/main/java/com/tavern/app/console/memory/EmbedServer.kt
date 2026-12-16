@@ -24,6 +24,10 @@ object EmbedServer {
     // kilobytes rather than one short sentence, and the caps are sized for that.
     private const val MAX_HEAD = 8192
     private const val MAX_BODY = 65536
+    // The engine is the only client, and it is the process that writes this file. One secret
+    // serves both directions of the loopback pair.
+    private const val TOKEN_HEADER = "x-stctrl-token"
+    private const val TOKEN_FILE = "agent/memory-token.txt"
 
     @Volatile private var socket: ServerSocket? = null
     @Volatile private var worker: Thread? = null
@@ -71,7 +75,7 @@ object EmbedServer {
             val input = BufferedInputStream(connection.getInputStream())
             val request = readRequest(input) ?: return
             val response = when {
-                request.first.startsWith("GET /health") -> {
+                request.line.startsWith("GET /health") -> {
                     // `ok` answers "can this thing make a vector right now", not "is the
                     // listener up". A constant true would report a build without a model as
                     // healthy, and the engine would send batches at a listener that can only
@@ -108,7 +112,13 @@ object EmbedServer {
                     if (size > 0) health.put("dim", size) else health.put("dimPending", true)
                     health.toString()
                 }
-                request.first.startsWith("POST /embed") -> handleEmbed(context, request.second)
+                request.line.startsWith("POST /embed") ->
+                    // The port is shared with every app on the device. Loopback already keeps the
+                    // network out, but without this check any installed app could spend the
+                    // reader's battery on vectors. /health stays open: it answers a status probe
+                    // and carries nothing.
+                    if (authorized(context, request.head)) handleEmbed(context, request.body)
+                    else JSONObject().put("ok", false).put("error", "unauthorized").toString()
                 else -> JSONObject().put("ok", false).put("error", "unknown route").toString()
             }
             val bytes = response.toByteArray(Charsets.UTF_8)
@@ -159,7 +169,9 @@ object EmbedServer {
     }
 
     /** Enough HTTP to read one request: request line, headers, then Content-Length bytes. */
-    private fun readRequest(input: BufferedInputStream): Pair<String, String>? {
+    private class Request(val line: String, val head: String, val body: String)
+
+    private fun readRequest(input: BufferedInputStream): Request? {
         val head = StringBuilder()
         var seen = 0
         while (true) {
@@ -170,11 +182,12 @@ object EmbedServer {
             if (seen > MAX_HEAD) return null
             if (head.endsWith("\r\n\r\n")) break
         }
-        val lines = head.toString().split("\r\n")
+        val text = head.toString()
+        val lines = text.split("\r\n")
         val requestLine = lines.firstOrNull() ?: return null
         val length = lines.firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
             ?.substringAfter(':')?.trim()?.toIntOrNull() ?: 0
-        if (length <= 0 || length > MAX_BODY) return requestLine to ""
+        if (length <= 0 || length > MAX_BODY) return Request(requestLine, text, "")
         val body = ByteArray(length)
         var read = 0
         while (read < length) {
@@ -182,6 +195,36 @@ object EmbedServer {
             if (count < 0) break
             read += count
         }
-        return requestLine to String(body, 0, read, Charsets.UTF_8)
+        return Request(requestLine, text, String(body, 0, read, Charsets.UTF_8))
+    }
+
+    /**
+     * The engine writes this file during its own start, before it can ask for a vector, so an
+     * empty answer here means no engine has started yet rather than a setup that can never match.
+     */
+    @Volatile private var tokenValue = ""
+    @Volatile private var tokenStamp = 0L
+
+    private fun tokenFor(context: Context): String {
+        val file = java.io.File(context.filesDir, TOKEN_FILE)
+        val stamp = runCatching { file.lastModified() }.getOrDefault(0L)
+        if (stamp != 0L && stamp == tokenStamp) return tokenValue
+        tokenValue = runCatching { file.readText().trim() }.getOrDefault("")
+        tokenStamp = stamp
+        return tokenValue
+    }
+
+    private fun authorized(context: Context, head: String): Boolean {
+        val expected = tokenFor(context)
+        if (expected.isEmpty()) return false
+        val offered = head.split("\r\n").firstOrNull {
+            it.startsWith(TOKEN_HEADER, ignoreCase = true)
+        }?.substringAfter(':')?.trim().orEmpty()
+        if (offered.isEmpty()) return false
+        // Constant-time compare: the value is a local secret, but timing is free to remove.
+        return java.security.MessageDigest.isEqual(
+            offered.toByteArray(Charsets.UTF_8),
+            expected.toByteArray(Charsets.UTF_8),
+        )
     }
 }

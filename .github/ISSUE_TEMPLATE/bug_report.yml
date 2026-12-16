@@ -1,0 +1,71 @@
+name: 问题报告
+description: 报告一个可复现的问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前先确认使用的是最新版本。日志里可能有你的 API Key，贴出来之前先删掉。
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      description: 关于页可以看到，形如 2.2.0
+      placeholder: "2.2.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: abi
+    attributes:
+      label: 安装包
+      description: 与文件名里的架构一致
+      options:
+        - arm64（绝大多数手机）
+        - arm32（较老的 32 位设备）
+        - 不确定
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android 版本
+      placeholder: "Android 14 / API 34"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 机型
+      placeholder: "厂商 + 型号"
+  - type: textarea
+    id: what
+    attributes:
+      label: 现象
+      description: 发生了什么，和预期差在哪里
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从打开应用开始，按顺序写到问题出现
+      placeholder: |
+        1. 打开控制台
+        2. 进入记忆页
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志
+      description: |
+        控制台的日志页可以导出。贴之前删掉 API Key、Token 与聊天内容。
+      render: text
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 日志中已删除 API Key、Token 与聊天内容
+          required: true

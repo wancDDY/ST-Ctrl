@@ -1,6 +1,14 @@
 package com.tavern.app.console.pages
 
-import com.tavern.app.console.components.SkeletonList
+import androidx.compose.animation.core.tween
+import com.tavern.app.console.theme.LocalFluentMotion
+import com.tavern.app.console.theme.offsetSpring
+import com.tavern.app.console.components.AppAlertDialog
+import com.tavern.app.console.components.AppProgressBar
+import android.os.SystemClock
+
+import com.tavern.app.console.components.holdShownPlaceholder
+import com.tavern.app.console.components.SkeletonFileList
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -73,6 +81,7 @@ fun FileManagerScreen(
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val motion = LocalFluentMotion.current
     val bg = MaterialTheme.colorScheme.background
     val surface = MaterialTheme.colorScheme.surface
     val onBg = MaterialTheme.colorScheme.onBackground
@@ -125,11 +134,24 @@ fun FileManagerScreen(
     fun reload() {
         scope.launch {
             isLoading = true; loadError = null
+            val startedAt = SystemClock.elapsedRealtime()
             fm.listDirectory(currentDir).fold(onSuccess = { items = it }, onFailure = { loadError = it.message })
+            holdShownPlaceholder(SystemClock.elapsedRealtime() - startedAt)
             isLoading = false
         }
         selectMode = false
         selectedPaths = emptySet()
+    }
+
+    // The operation runs off this page, so its answer arrives here whenever it finishes — possibly
+    // after the reader has walked away and come back.
+    val fileTaskResult by com.tavern.app.console.FileTaskState.result.collectAsState()
+    LaunchedEffect(fileTaskResult) {
+        fileTaskResult?.let { text ->
+            AppToast.show(ctx, text, Toast.LENGTH_SHORT)
+            com.tavern.app.console.FileTaskState.clearResult()
+            reload()
+        }
     }
 
     // Import conflict state
@@ -272,16 +294,17 @@ fun FileManagerScreen(
                 title = segments.lastOrNull() ?: "core",
                 onBack = onBack,
                 actions = {
-                    TextButton(onClick = {
-                        selectMode = !selectMode
-                        if (!selectMode) selectedPaths = emptySet()
-                    }) {
-                        Icon(
-                            if (selectMode) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
-                            null, tint = if (selectMode) accent else muted, modifier = Modifier.size(AppDimens.iconMd)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text("选择", color = if (selectMode) accent else muted, style = MaterialTheme.typography.bodySmall)
+                    // Selection mode carries its own cancel beside the count; the entry that
+                    // starts it steps aside so the screen does not offer two ways out.
+                    if (!selectMode) {
+                        TextButton(onClick = { selectMode = true }) {
+                            Icon(
+                                Icons.Outlined.CheckBoxOutlineBlank,
+                                null, tint = muted, modifier = Modifier.size(AppDimens.iconMd)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("选择", color = muted, style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                     TextButton(onClick = { importLauncher.launch(arrayOf("*/*")) }) {
                         Icon(Icons.Outlined.FileUpload, null, tint = accent, modifier = Modifier.size(AppDimens.iconMd))
@@ -339,7 +362,7 @@ fun FileManagerScreen(
             // what the platform's pull feedback outlines.
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 when {
-                    isLoading -> SkeletonList(modifier = Modifier.fillMaxSize(), withSubtitle = false)
+                    isLoading -> SkeletonFileList(modifier = Modifier.fillMaxSize())
                     loadError != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("加载失败", color = LocalAppColors.current.error, style = MaterialTheme.typography.bodyLarge)
@@ -360,7 +383,11 @@ fun FileManagerScreen(
                                     selectMode = selectMode,
                                     isSelected = item.file.absolutePath in selectedPaths,
                                     isHighlighted = item.file.absolutePath == highlightPath,
-                                    modifier = Modifier.animateItem(),
+                                    modifier = Modifier.animateItem(
+                                        placementSpec = motion.offsetSpring(motion.expand),
+                                        fadeInSpec = tween(motion.quickMs, easing = motion.easingOut),
+                                        fadeOutSpec = tween(motion.quickMs, easing = motion.easingOut),
+                                    ),
                                     onClick = {
                                         if (selectMode) {
                                             selectedPaths = if (item.file.absolutePath in selectedPaths)
@@ -378,8 +405,17 @@ fun FileManagerScreen(
                                         if (!selectMode) {
                                             selectMode = true
                                             selectedPaths = setOf(item.file.absolutePath)
+                                            // The single-item menu opens once, on entry. In
+                                            // selection mode the bar owns compress, export and
+                                            // delete, so a second menu would repeat them.
+                                            menuTarget = item
+                                        } else {
+                                            selectedPaths = if (item.file.absolutePath in selectedPaths) {
+                                                selectedPaths - item.file.absolutePath
+                                            } else {
+                                                selectedPaths + item.file.absolutePath
+                                            }
                                         }
-                                        menuTarget = item
                                     }
                                 )
                             }
@@ -389,8 +425,8 @@ fun FileManagerScreen(
             }
         }
 
-        // Batch action bar — shown when multi items selected
-        if (selectMode && selectedPaths.isNotEmpty()) {
+        // Batch action bar — shown when items are selected and no menu is covering it
+        if (selectMode && selectedPaths.isNotEmpty() && menuTarget == null) {
             Surface(
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 color = surface, shape = AppCardShape,
@@ -413,7 +449,13 @@ fun FileManagerScreen(
                         Text("压缩", color = accent, style = MaterialTheme.typography.bodySmall)
                     }
                     // Batch export — compress to zip then export (Android only supports single file export)
-                    TextButton(onClick = {
+                    TextButton(
+                        // Neutral press, red label: the same rule as every other destructive
+                        // action in the console.
+                        colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        ),
+                        onClick = {
                         val targets = items.filter { it.file.absolutePath in selectedPaths }
                         if (targets.size == 1 && !targets.first().isDirectory) {
                             exportTarget = targets.first()
@@ -467,9 +509,8 @@ fun FileManagerScreen(
         }
     }
 
-    // Context menu — single vs batch
+    // Context menu for one file, opened on the long press that enters selection mode
     menuTarget?.let { item ->
-        val batchMode = selectMode && selectedPaths.size > 1
         val isZip = item.extension == "zip"
         DropdownMenu(
             expanded = true,
@@ -479,98 +520,49 @@ fun FileManagerScreen(
             // card that happens to be floating, and every other card here is white.
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
-            if (batchMode) {
-                // Batch context menu
-                DropdownMenuItem(
-                    text = { Text("已选 ${selectedPaths.size} 项", color = onSurface, fontWeight = FontWeight.SemiBold) },
-                    onClick = { menuTarget = null }, leadingIcon = { Icon(Icons.Outlined.CheckBox, null, tint = accent) },
-                    enabled = false
-                )
-                HorizontalDivider()
-                DropdownMenuItem(text = { Text("压缩选中（${selectedPaths.size} 项）") }, onClick = {
-                    menuTarget = null
-                    multiCompressTargets = items.filter { it.file.absolutePath in selectedPaths }
-                    compressName = "archive_${selectedPaths.size}.zip"
-                }, leadingIcon = { Icon(Icons.Outlined.Archive, null) })
-                DropdownMenuItem(text = { Text("导出选中（${selectedPaths.size} 项）") }, onClick = {
-                    menuTarget = null
-                    val targets = items.filter { it.file.absolutePath in selectedPaths }
-                    if (targets.size == 1 && !targets.first().isDirectory) {
-                        exportTarget = targets.first()
-                    } else {
-                        scope.launch {
-                            isCompressing = true
-                            compressMsg = "正在压缩 ${targets.size} 个文件…"
-                            val fn = "export_${targets.size}.zip"
-                            val zf = File(currentDir, fn)
-                            fm.compressItems(targets, zf).fold(
-                                onSuccess = {
-                                    isCompressing = false
-                                    AppToast.show(ctx, "已压缩：$fn", Toast.LENGTH_SHORT)
-                                    exportTarget = FileItem(zf, zf.name, false, zf.length(), zf.lastModified(), "zip")
-                                },
-                                onFailure = {
-                                    isCompressing = false
-                                    AppToast.show(ctx, "压缩失败：${it.message}", Toast.LENGTH_SHORT)
-                                }
-                            )
-                        }
-                    }
-                }, leadingIcon = { Icon(Icons.Outlined.FileDownload, null) })
-                DropdownMenuItem(text = { Text("删除选中（${selectedPaths.size} 项）", color = LocalAppColors.current.error) }, onClick = {
-                    menuTarget = null
-                    deleteTarget = items.first { it.file.absolutePath in selectedPaths }
-                }, leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = LocalAppColors.current.error) })
-                HorizontalDivider()
-                DropdownMenuItem(text = { Text("取消选择") }, onClick = {
-                    menuTarget = null; selectedPaths = emptySet(); selectMode = false
-                }, leadingIcon = { Icon(Icons.Outlined.Deselect, null) })
+            if (item.isDirectory) {
+                DropdownMenuItem(text = { Text("打开") }, onClick = { menuTarget = null; currentDir = item.file },
+                    leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) })
             } else {
-                // Single-item context menu
-                if (item.isDirectory) {
-                    DropdownMenuItem(text = { Text("打开") }, onClick = { menuTarget = null; currentDir = item.file },
-                        leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) })
-                } else {
-                    DropdownMenuItem(text = { Text("查看") }, onClick = {
-                        menuTarget = null
-                        if (FileManager.isText(item.extension)) viewText = item
-                        else if (FileManager.isImage(item.extension)) viewImage = item
-                    }, leadingIcon = { Icon(Icons.Outlined.Visibility, null) })
-                }
-                DropdownMenuItem(text = { Text("重命名") }, onClick = {
-                    menuTarget = null; renameTarget = item; renameText = item.name; actionError = null
-                }, leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) })
-                DropdownMenuItem(text = { Text("压缩") }, onClick = {
+                DropdownMenuItem(text = { Text("查看") }, onClick = {
                     menuTarget = null
-                    compressTarget = item
-                    compressName = item.name.removeSuffix("/") + ".zip"
-                }, leadingIcon = { Icon(Icons.Outlined.Archive, null) })
-                if (isZip) {
-                    DropdownMenuItem(text = { Text("解压到当前目录") }, onClick = {
-                        menuTarget = null; decompressTarget = item
-                    }, leadingIcon = { Icon(Icons.Outlined.Unarchive, null) })
-                }
-                if (!item.isDirectory) {
-                    DropdownMenuItem(text = { Text("导出") }, onClick = {
-                        menuTarget = null; exportTarget = item
-                    }, leadingIcon = { Icon(Icons.Outlined.FileDownload, null) })
-                }
-                DropdownMenuItem(text = { Text("复制路径") }, onClick = {
-                    menuTarget = null
-                    val c = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    c.setPrimaryClip(ClipData.newPlainText("", item.file.absolutePath))
-                    AppToast.show(ctx, "已复制", Toast.LENGTH_SHORT)
-                }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) })
-                DropdownMenuItem(text = { Text("删除", color = LocalAppColors.current.error) }, onClick = {
-                    menuTarget = null; deleteTarget = item; actionError = null
-                }, leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = LocalAppColors.current.error) })
+                    if (FileManager.isText(item.extension)) viewText = item
+                    else if (FileManager.isImage(item.extension)) viewImage = item
+                }, leadingIcon = { Icon(Icons.Outlined.Visibility, null) })
             }
+            DropdownMenuItem(text = { Text("重命名") }, onClick = {
+                menuTarget = null; renameTarget = item; renameText = item.name; actionError = null
+            }, leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) })
+            DropdownMenuItem(text = { Text("压缩") }, onClick = {
+                menuTarget = null
+                compressTarget = item
+                compressName = item.name.removeSuffix("/") + ".zip"
+            }, leadingIcon = { Icon(Icons.Outlined.Archive, null) })
+            if (isZip) {
+                DropdownMenuItem(text = { Text("解压到当前目录") }, onClick = {
+                    menuTarget = null; decompressTarget = item
+                }, leadingIcon = { Icon(Icons.Outlined.Unarchive, null) })
+            }
+            if (!item.isDirectory) {
+                DropdownMenuItem(text = { Text("导出") }, onClick = {
+                    menuTarget = null; exportTarget = item
+                }, leadingIcon = { Icon(Icons.Outlined.FileDownload, null) })
+            }
+            DropdownMenuItem(text = { Text("复制路径") }, onClick = {
+                menuTarget = null
+                val c = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                c.setPrimaryClip(ClipData.newPlainText("", item.file.absolutePath))
+                AppToast.show(ctx, "已复制", Toast.LENGTH_SHORT)
+            }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) })
+            DropdownMenuItem(text = { Text("删除", color = LocalAppColors.current.error) }, onClick = {
+                menuTarget = null; deleteTarget = item; actionError = null
+            }, leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = LocalAppColors.current.error) })
         }
     }
 
     // Create folder
     if (showCreate) {
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { showCreate = false },
             title = { Text("新建文件夹", color = onBg, fontWeight = FontWeight.SemiBold) },
             text = {
@@ -591,7 +583,7 @@ fun FileManagerScreen(
 
     // Rename
     renameTarget?.let { item ->
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { renameTarget = null },
             title = { Text("重命名", color = onBg, fontWeight = FontWeight.SemiBold) },
             text = {
@@ -619,7 +611,7 @@ fun FileManagerScreen(
         val deleteList = if (isBatch) batchTargets else listOf(item)
         val inDataDir = deleteList.any { it.file.absolutePath.contains("/core/data/") }
         val nodeIsRunning = com.tavern.app.node.NodeState.state.value == com.tavern.app.node.NodeState.State.RUNNING
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text(if (isBatch) "确认批量删除" else "确认删除", color = onBg, fontWeight = FontWeight.SemiBold) },
             text = {
@@ -669,14 +661,17 @@ fun FileManagerScreen(
                         }
                     }
                     DialogConfirmButton(text = if (deleteList.size == 1) "删除" else "删除 ${deleteList.size} 项", color = LocalAppColors.current.error, onClick = {
-                        scope.launch {
+                        val list = deleteList
+                        deleteTarget = null; selectedPaths = emptySet(); selectMode = false
+                        // Off the page's scope: a delete of a large folder is one blocking walk,
+                        // and a page-scoped launch abandons it halfway through the tree.
+                        com.tavern.app.console.FileTaskState.start(
+                            ctx,
+                            if (list.size == 1) "正在删除" else "正在删除 ${list.size} 项",
+                        ) { manager ->
                             var failed = 0
-                            deleteList.forEach { d -> fm.deleteItem(d).onFailure { failed++ } }
-                            if (failed == 0) {
-                                deleteTarget = null; selectedPaths = emptySet(); selectMode = false; reload()
-                            } else {
-                                actionError = "${deleteList.size} 项中有 $failed 项删除失败"
-                            }
+                            list.forEach { d -> manager.deleteItem(d).onFailure { failed++ } }
+                            if (failed == 0) "已删除" else "${list.size} 项中有 $failed 项删除失败"
                         }
                     })
                 }
@@ -689,7 +684,7 @@ fun FileManagerScreen(
     // Compress single item dialog
     compressTarget?.let { item ->
         val defaultName = item.name.removeSuffix("/") + ".zip"
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { compressTarget = null; compressName = "" },
             title = { Text("压缩", color = onBg, fontWeight = FontWeight.SemiBold) },
             text = {
@@ -730,7 +725,7 @@ fun FileManagerScreen(
         val defaultName = if (multiCompressTargets.size == 1)
             multiCompressTargets.first().name.removeSuffix("/") + ".zip"
         else "archive_${multiCompressTargets.size}.zip"
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { multiCompressTargets = emptyList(); compressName = "" },
             title = { Text("批量压缩", color = onBg, fontWeight = FontWeight.SemiBold) },
             text = {
@@ -783,7 +778,7 @@ fun FileManagerScreen(
 
     // Import conflict dialog
     importConflictUri?.let { uri ->
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { importConflictUri = null },
             title = { Text("文件已存在", color = onBg, fontWeight = FontWeight.SemiBold) },
             text = { Text("「$importConflictName」已存在。覆盖会替换原文件，无法恢复。", color = onSurface, style = MaterialTheme.typography.bodyLarge) },
@@ -841,7 +836,7 @@ fun FileManagerScreen(
             }
         }
 
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { if (!isDecompressing) decompressTarget = null },
             title = { Text("解压", color = onBg, fontWeight = FontWeight.SemiBold) },
             text = {
@@ -898,9 +893,7 @@ fun FileManagerScreen(
 
                     if (isDecompressing) {
                         Spacer(Modifier.height(12.dp))
-                        LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth(),
-                            color = accent, trackColor = accent.copy(alpha = AppAlpha.tint))
+                        AppProgressBar(progress = null)
                         Spacer(Modifier.height(4.dp))
                         Text(decompressPhase, color = muted, style = MaterialTheme.typography.bodySmall)
                     }
@@ -964,7 +957,7 @@ fun FileManagerScreen(
 
     // Compression progress dialog
     if (isCompressing) {
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = {},
             title = { Text("处理中", fontWeight = FontWeight.SemiBold, color = onBg) },
             text = {

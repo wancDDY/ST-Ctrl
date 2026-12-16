@@ -55,6 +55,17 @@ object NodeState {
         ctxRef = java.lang.ref.WeakReference(ctx.applicationContext)
     }
 
+    /**
+     * The port the reader configured, published before Node binds anything.
+     *
+     * The notification is built the moment the service starts and reads this value; left at the
+     * built-in default it advertised 8000 until Node reported the real one, so a reader on a
+     * custom port saw two different addresses in the same minute.
+     */
+    fun seedPort(port: Int) {
+        if (port in 1024..65535) _port.value = port
+    }
+
     /** Called by MainActivity (main process) — registers receiver to sync local state */
     fun initAsSecondary(ctx: Context): BroadcastReceiver {
         val receiver = object : BroadcastReceiver() {

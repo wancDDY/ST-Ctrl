@@ -83,6 +83,45 @@ class DesignTokensTest {
         assertTrue(contrastRatio(FluentColors.DarkOnBackground, FluentColors.DarkBackground) >= 4.5)
     }
 
+    // The dark hierarchy is carried by lightness, so a card has to be lighter than the
+    // page and a plate lighter than the card. Flat or inverted steps put every surface
+    // back on the shadow, which is the shape of the theme this replaces.
+    @Test
+    fun `dark surfaces rise in lightness`() {
+        val ladder = listOf(
+            FluentColors.DarkBackground,
+            FluentColors.DarkSurfaceContainerLow,
+            FluentColors.DarkSurface,
+            FluentColors.DarkSurfaceContainerHigh,
+            FluentColors.DarkSurfaceContainerHighest
+        ).map { relativeLuminance(it) }
+        ladder.zipWithNext().forEach { (lower, higher) ->
+            assertTrue("dark surface ladder is not rising: $ladder", higher > lower)
+        }
+    }
+
+    @Test
+    fun `dark secondary text clears the contrast floor on every dark surface`() {
+        listOf(
+            FluentColors.DarkBackground,
+            FluentColors.DarkSurface,
+            FluentColors.DarkSurfaceContainerHighest
+        ).forEach { surface ->
+            assertTrue(
+                "secondary text on $surface",
+                contrastRatio(FluentColors.DarkOnSurfaceVariant, surface) >= 4.5
+            )
+        }
+    }
+
+    @Test
+    fun `dark ink on the error fill clears the contrast floor`() {
+        assertTrue(contrastRatio(FluentColors.DarkOnError, FluentColors.DarkError) >= 4.5)
+        assertTrue(
+            contrastRatio(FluentColors.DarkOnErrorContainer, FluentColors.DarkErrorContainer) >= 4.5
+        )
+    }
+
     @Test
     fun `log severity colours stay legible on the log plate`() {
         listOf(

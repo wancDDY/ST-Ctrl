@@ -62,11 +62,6 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * One colour per kind. They are chosen to stay apart on both plates: teal for the cast, amber for
- * what they carry, violet for what they promised, rose for what turned, slate for dust. A person
- * and a prop sharing a hue was half of why the map read as a single mass.
- */
-/**
  * Shortest distance from a point to a segment, in pixels. Pure so the edge hit test can be
  * unit-tested without a canvas.
  */
@@ -84,31 +79,6 @@ internal fun distanceToSegment(
     val nearestX = ax + dx * t
     val nearestY = ay + dy * t
     return hypot(px - nearestX, py - nearestY)
-}
-
-private fun colorOf(kind: MemoryNodeKind): Color = when (kind) {
-    MemoryNodeKind.SCENE -> Color(0xFF1D4ED8)
-    MemoryNodeKind.PERSON -> Color(0xFF0D9488)
-    MemoryNodeKind.PLACE -> Color(0xFF0369A1)
-    MemoryNodeKind.ITEM -> Color(0xFFB45309)
-    MemoryNodeKind.PROMISE -> Color(0xFF7C3AED)
-    MemoryNodeKind.EVENT -> Color(0xFFDB2777)
-    MemoryNodeKind.ENTRY -> Color(0xFF94A3B8)
-}
-
-/**
- * Edges are coloured by what they mean, not by what they join. Drawn in one grey, a key in
- * someone's pocket and a master-apprentice bond look the same, and the only way to tell them
- * apart is to zoom in and read a label that is not there.
- */
-private fun edgeColor(kind: MemoryEdgeKind): Color = when (kind) {
-    MemoryEdgeKind.PRESENCE -> Color(0xFF0EA5E9)
-    MemoryEdgeKind.AT -> Color(0xFF059669)
-    MemoryEdgeKind.HOLD -> Color(0xFFD97706)
-    MemoryEdgeKind.RELATION -> Color(0xFFDB2777)
-    MemoryEdgeKind.PROMISE -> Color(0xFF7C3AED)
-    MemoryEdgeKind.CAUSE -> Color(0xFF64748B)
-    MemoryEdgeKind.OTHER -> Color(0xFF94A3B8)
 }
 
 private fun edgeAlpha(kind: MemoryEdgeKind): Float = when (kind) {
@@ -152,6 +122,28 @@ fun MemoryGraphView(
     val visibleEdges = remember(graph, visibleIds) {
         graph.edges.filter { it.from in visibleIds && it.to in visibleIds }
     }
+    // Ring radii and the focus set describe the graph and the selection, not the frame: worked out
+    // inside the draw pass they rebuilt a list and a set on every pinch or pan.
+    val ringRadii = remember(visibleNodes) {
+        visibleNodes.filter { it.layer > 0 }
+            .map { (hypot(it.x - 0.5f, it.y - 0.5f) * 200).roundToInt() }
+            .distinct()
+    }
+    val focusNodes = remember(selectedNode, selectedEdge, graph) {
+        if (selectedEdge != null) {
+            setOf(selectedEdge.from, selectedEdge.to)
+        } else {
+            selectedNode?.let { node ->
+                graph.edges.filter { it.from == node.id || it.to == node.id }
+                    .map { if (it.from == node.id) it.to else it.from } + node.id
+            }.orEmpty().toSet()
+        }
+    }
+    // Label placement needs the drafts, their boxes and a keep mask; this view keeps one of each
+    // rather than building three collections for every frame of a gesture.
+    val drafts = remember { ArrayList<DraftLabel>() }
+    val boxes = remember { ArrayList<LabelBox>() }
+    val fitScratch = remember { LabelFitScratch() }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
@@ -246,10 +238,7 @@ fun MemoryGraphView(
                 scale(scale, scale, center)
             }) {
                 // One faint ring per visible depth, at the radius its nodes actually sit on.
-                visibleNodes.filter { it.layer > 0 }
-                    .map { (hypot(it.x - 0.5f, it.y - 0.5f) * 200).roundToInt() }
-                    .distinct()
-                    .forEach { ring ->
+                ringRadii.forEach { ring ->
                         drawCircle(
                             color = orbitColor,
                             radius = side * ring / 400f,
@@ -266,14 +255,6 @@ fun MemoryGraphView(
                 // One focus at a time: a selected line stands alone, a selected node keeps its
                 // own lines lit, and everything else steps back to a quarter of its ink.
                 val focusedEdge = selectedEdge
-                val focusNodes = if (focusedEdge != null) {
-                    setOf(focusedEdge.from, focusedEdge.to)
-                } else {
-                    selectedNode?.let { node ->
-                        graph.edges.filter { it.from == node.id || it.to == node.id }
-                            .map { if (it.from == node.id) it.to else it.from } + node.id
-                    }.orEmpty().toSet()
-                }
                 fun edgeFocus(edge: MemoryEdge): Float = when {
                     focusedEdge != null -> if (edge == focusedEdge) 1f else 0.25f
                     focusNodes.isNotEmpty() -> if (edge.from in focusNodes || edge.to in focusNodes) 1f else 0.25f
@@ -302,7 +283,7 @@ fun MemoryGraphView(
                     }
                     val radius = minOf(nodeRadius(node, sceneRadius), cap)
                     val dim = nodeFocus(node.id)
-                    val color = colorOf(node.kind)
+                    val color = memoryNodeColor(node.kind)
                     drawCircle(color = color.copy(alpha = 0.10f * dim), radius = radius * 1.55f, center = position)
                     drawCircle(color = color.copy(alpha = dim), radius = radius, center = position)
                     drawCircle(color = Color.White.copy(alpha = dim), radius = radius, center = position, style = Stroke(width = 1.5f))
@@ -374,7 +355,7 @@ fun MemoryGraphView(
                     measurer = measurer,
                     text = text,
                     at = labelAt,
-                    color = edgeColor(edge.kind),
+                    color = memoryEdgeColor(edge.kind),
                     frame = size,
                 )
             }
@@ -383,7 +364,8 @@ fun MemoryGraphView(
             // grey band: the reader could not tell which word belonged to which dot. Labels are
             // now placed in priority order and one that would land on an already-placed label is
             // skipped. Nothing is lost — zooming separates them, and tapping a dot still names it.
-            val drafts = ArrayList<DraftLabel>()
+            drafts.clear()
+            boxes.clear()
             visibleNodes.forEachIndexed { index, node ->
                 if (scale < labelZoomOf(node.kind)) return@forEachIndexed
                 val position = onScreen(
@@ -405,27 +387,24 @@ fun MemoryGraphView(
                 }
                 val labelY = position.y + minOf(nodeRadius(node, sceneRadius), cap) * scale +
                     with(density) { 3.dp.toPx() }
-                drafts += DraftLabel(
-                    index = index,
-                    priority = labelPriority(node),
-                    layout = layout,
-                    at = Offset(labelX, labelY),
-                )
-            }
-            val keep = labelsThatFit(drafts.map { draft ->
+                val priority = labelPriority(node)
+                val at = Offset(labelX, labelY)
+                drafts += DraftLabel(index = index, priority = priority, layout = layout, at = at)
                 // Two pixels of air around each box: boxes that merely touch read as one word when
                 // the gap is zero, and "not overlapping" is not the same as "legible".
-                LabelBox(
-                    index = draft.index,
-                    priority = draft.priority,
-                    left = draft.at.x - 2f,
-                    top = draft.at.y - 1f,
-                    right = draft.at.x + draft.layout.size.width + 2f,
-                    bottom = draft.at.y + draft.layout.size.height + 1f,
+                boxes += LabelBox(
+                    index = index,
+                    priority = priority,
+                    left = at.x - 2f,
+                    top = at.y - 1f,
+                    right = at.x + layout.size.width + 2f,
+                    bottom = at.y + layout.size.height + 1f,
                 )
-            }).toSet()
+            }
+            boxes.sortWith(LabelOrder)
+            val keep = labelKeepMask(boxes, visibleNodes.size, fitScratch)
             drafts.forEach { draft ->
-                if (draft.index in keep) {
+                if (keep[draft.index]) {
                     drawText(textLayoutResult = draft.layout, topLeft = draft.at)
                 }
             }
@@ -476,27 +455,69 @@ internal data class LabelBox(
 )
 
 /**
- * Which labels can be drawn at once.
+ * Placement order: the heaviest names first, and among equals the one earlier in the list.
  *
- * Highest priority first; a box that would overlap one already accepted is dropped. Ties keep the
- * earlier index, so the same frame always draws the same names. Zooming spreads the boxes apart
- * and a skipped name returns as soon as there is room — the thinning is a property of the current
- * view, not a decision stored anywhere.
+ * One comparator for the whole app rather than one per frame, and the same order the fit test has
+ * always used, so a frame always draws the same names.
+ */
+private val LabelOrder = compareByDescending<LabelBox> { it.priority }.thenBy { it.index }
+
+/**
+ * What [labelKeepMask] writes into, one holder per view.
+ *
+ * Both members are reused: the taken list is cleared between frames and the mask is only replaced
+ * when a larger graph asks for more room than it has.
+ */
+internal class LabelFitScratch {
+    internal val taken = ArrayList<LabelBox>()
+    private var mask = BooleanArray(0)
+
+    internal fun maskOf(size: Int): BooleanArray {
+        if (mask.size < size) mask = BooleanArray(size)
+        mask.fill(false)
+        return mask
+    }
+}
+
+/**
+ * Which labels can be drawn at once, as a mask over the node index.
+ *
+ * [boxes] must already be in [LabelOrder]. A box that would overlap one already accepted is
+ * dropped; zooming spreads the boxes apart and a skipped name returns as soon as there is room —
+ * the thinning is a property of the current view, not a decision stored anywhere. The mask belongs
+ * to [scratch] and is overwritten by the next call.
+ */
+internal fun labelKeepMask(boxes: List<LabelBox>, size: Int, scratch: LabelFitScratch): BooleanArray {
+    val keep = scratch.maskOf(size)
+    val taken = scratch.taken
+    taken.clear()
+    for (box in boxes) {
+        var clash = false
+        for (other in taken) {
+            if (other.left < box.right && box.left < other.right &&
+                other.top < box.bottom && box.top < other.bottom) {
+                clash = true
+                break
+            }
+        }
+        if (clash) continue
+        taken.add(box)
+        keep[box.index] = true
+    }
+    return keep
+}
+
+/**
+ * Which labels can be drawn at once, in placement order.
+ *
+ * The form without a scratch holder: it builds what it needs and hands back the indices, which is
+ * what the fit tests read. The map itself reads [labelKeepMask] so a frame allocates nothing.
  */
 internal fun labelsThatFit(boxes: List<LabelBox>): List<Int> {
-    val taken = ArrayList<LabelBox>()
-    val kept = ArrayList<Int>()
-    boxes.sortedWith(compareByDescending<LabelBox> { it.priority }.thenBy { it.index })
-        .forEach { box ->
-            val clash = taken.any { other ->
-                other.left < box.right && box.left < other.right &&
-                    other.top < box.bottom && box.top < other.bottom
-            }
-            if (clash) return@forEach
-            taken += box
-            kept += box.index
-        }
-    return kept
+    val ordered = boxes.sortedWith(LabelOrder)
+    val size = (ordered.maxOfOrNull { it.index } ?: -1) + 1
+    val keep = labelKeepMask(ordered, size, LabelFitScratch())
+    return ordered.filter { keep[it.index] }.map { it.index }
 }
 
 /**
@@ -563,7 +584,7 @@ private fun DrawScope.drawEdgeLine(
     val cap = if (focus >= 1f) 5f / scale + 1.5f else 5f / scale
     val strokeWidth = minOf(width, cap)
     drawLine(
-        color = edgeColor(edge.kind).copy(alpha = alpha.coerceAtMost(0.95f)),
+        color = memoryEdgeColor(edge.kind).copy(alpha = alpha.coerceAtMost(0.95f)),
         start = start,
         end = end,
         strokeWidth = strokeWidth,
@@ -693,7 +714,7 @@ private fun KindDot(kind: MemoryNodeKind, label: String) {
         Surface(
             modifier = Modifier.size(7.dp),
             shape = CircleShape,
-            color = colorOf(kind),
+            color = memoryNodeColor(kind),
         ) {}
         Text(
             " " + label,
@@ -709,7 +730,7 @@ private fun EdgeSample(kind: MemoryEdgeKind, label: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Canvas(modifier = Modifier.size(width = 14.dp, height = 6.dp)) {
             drawLine(
-                color = edgeColor(kind),
+                color = memoryEdgeColor(kind),
                 start = Offset(0f, size.height / 2f),
                 end = Offset(size.width, size.height / 2f),
                 strokeWidth = if (kind == MemoryEdgeKind.CAUSE) 1.2f else 2f,

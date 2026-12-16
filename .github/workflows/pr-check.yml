@@ -1,0 +1,56 @@
+name: 构建、单元测试与 Lint
+
+# The release copy ships neither ST-Patcher nor docs/, so core patch integrity is checked
+# locally at packaging time (apply-perf-patch.py aborts when an anchor no longer matches).
+# This workflow covers the app's unit tests, lint and the memory runtime's own tests; the last
+# live outside the Gradle graph and are otherwise run by hand. In the release copy they are not
+# checked out, so that job skips instead of failing on a missing path.
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  memory:
+    runs-on: ubuntu-latest
+    # The release copy ships neither ST-Patcher nor docs/, so this job has nothing to run there
+    # and would fail on a missing path. It runs only where the tests are present.
+    if: ${{ hashFiles('ST-Patcher/chat-memory/test/*.test.cjs') != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 记忆引擎测试
+        run: node --test "ST-Patcher/chat-memory/test/*.test.cjs"
+      - name: 记忆服务接口测试
+        run: node --test "ST-Patcher/test/*.test.cjs"
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - name: 校验 LFS 文件已拉取
+        run: |
+          if [ -f tavern-app/app/src/main/assets/core/tavern-core.zip ]; then
+            size=$(stat -c%s tavern-app/app/src/main/assets/core/tavern-core.zip)
+            echo "core zip: $size bytes"
+            if [ "$size" -lt 10000000 ]; then
+              echo "核心包不是真实文件，LFS 未拉取"
+              exit 1
+            fi
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: 单元测试
+        run: cd tavern-app && ./gradlew test --no-daemon --console=plain
+      - name: Lint
+        run: cd tavern-app && ./gradlew lintDebug --no-daemon --console=plain
+      - name: 构建调试包
+        run: cd tavern-app && ./gradlew assembleDebug --no-daemon --console=plain

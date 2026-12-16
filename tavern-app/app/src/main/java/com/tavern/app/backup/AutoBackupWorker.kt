@@ -97,6 +97,14 @@ class AutoBackupWorker {
                 .edit().putBoolean(KEY_REMIND_ONLY, remindOnly).apply()
         }
 
+        /**
+         * The moment the schedule measures its next due date from: a manual backup also pushes
+         * the next automatic one back, so this is the same value the check compares against.
+         */
+        fun lastBackupMs(context: Context): Long =
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getLong(KEY_LAST_BACKUP_MS, 0L)
+
         /** Call after ANY successful backup (auto or manual). */
         fun recordBackupDone(context: Context) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -169,6 +177,9 @@ class AutoBackupWorker {
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Auto backup error", e)
+                    // A failure that never reached createBackup's own reporting, such as the data
+                    // lock being refused, ends the run just as silently.
+                    BackupState.postFailure(e.message?.takeIf { it.isNotBlank() } ?: "自动备份未完成")
                 } finally {
                     backupLock.set(false)
                 }
@@ -180,6 +191,7 @@ class AutoBackupWorker {
             val dataDir = File(coreDir, "data")
             if (!dataDir.exists()) {
                 Log.w(TAG, "data/ not found")
+                BackupState.postFailure("核心数据目录不存在，本次备份没有执行")
                 return
             }
 
@@ -209,8 +221,16 @@ class AutoBackupWorker {
                 !manager.hasPublicTreePermission()
             ) {
                 Log.w(TAG, "Public backup folder is not authorized; skipping auto backup")
+                // Nothing runs here, so the monitor would otherwise sit at its waiting line with no
+                // reason to show; renewing the grant is what the reader has to do.
+                BackupState.postFailure("公共备份文件夹的访问权限已失效，请在备份设置中重新授权")
                 return
             }
+            // Occupies the same flag the manual path does: a restore decides whether it may run by
+            // asking whether a copy owns the data tree, and a scheduled copy owns it just as much.
+            // Without this the island never showed a scheduled run and a restore could start on top
+            // of one. createBackup's own finally releases it.
+            BackupState.begin("自动备份")
             val result = manager.createBackup(
                 coreDir = coreDir,
                 coreVersion = "auto",
@@ -240,6 +260,11 @@ class AutoBackupWorker {
                 },
                 onFailure = { e ->
                     Log.e(TAG, "Auto backup failed", e)
+                    // The copy is the part that failed, and the monitor reproduces the reason it
+                    // gives, so both surfaces name the same cause.
+                    val reason = e.message?.takeIf { it.isNotBlank() } ?: "自动备份未完成"
+                    BackupState.appendLog("失败：$reason")
+                    BackupState.postFailure(reason)
                 }
             )
         }

@@ -23,8 +23,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CheckboxColors
@@ -41,7 +39,10 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import com.tavern.app.console.theme.AppAlpha
@@ -49,10 +50,16 @@ import com.tavern.app.console.theme.AppDimens
 import com.tavern.app.console.theme.AppRadius
 import com.tavern.app.console.theme.AppSpacing
 import com.tavern.app.console.theme.LocalAppColors
+import com.tavern.app.console.theme.pressScale
+import com.tavern.app.console.theme.rememberHaptics
 
 // Shared looks for the controls every page uses. A page that restates one of
 // these locally is how the console ended up with three chevron glyphs and two
 // dozen hand-written field colour sets.
+
+// The track settles before the thumb's spring does, so the state reads as decided while the thumb
+// is still travelling. It was 150 while the thumb was a tween and the two finished together.
+private const val SWITCH_TRACK_MS = 160
 
 /**
  * The console's single text-field look: the accent outlines a focused field, a
@@ -68,31 +75,6 @@ fun appTextFieldColors(): TextFieldColors {
         cursorColor = accent,
     )
 }
-
-/**
- * The one "this row opens something" mark. One glyph, size and tint everywhere:
- * a list whose rows alternate between a thin chevron and a thicker arrow reads as
- * two different controls.
- *
- * An expanding row uses [androidx.compose.material.icons.outlined.ExpandMore]
- * instead — pointing right means "go there", pointing down means "show more".
- */
-@Composable
-fun TrailingChevron(modifier: Modifier = Modifier) {
-    Icon(
-        imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.onBackground.copy(alpha = AppAlpha.onSurfaceTertiary),
-        modifier = modifier.size(AppDimens.iconMd),
-    )
-}
-
-/**
- * The console's one search field. A page that restates the glyph size and the
- * placeholder type scale draws a search field that looks smaller than the same
- * field on the next page, so both come from here.
- */
-
 
 /**
  * The toggle the console uses, drawn the way a phone draws one.
@@ -111,7 +93,18 @@ fun AppSwitch(
     trackColor: Color = LocalAppColors.current.accent,
 ) {
     val onSurface = MaterialTheme.colorScheme.onSurface
+    // The thumb is the ink colour of the track it sits on, not a fixed white: the
+    // dark track is a pale teal, and a white thumb on it is a shape you cannot see.
+    val thumbColor = MaterialTheme.colorScheme.onPrimary
     val motion = LocalFluentMotion.current
+    val haptics = rememberHaptics()
+    // The tick follows the value, not the tap. A settings row that toggles the same switch when
+    // its label is pressed goes through a different handler, and a switch that ticks only when its
+    // own thumb is hit reads as the two halves of one control behaving differently.
+    var settled by remember { mutableStateOf(false) }
+    LaunchedEffect(checked) {
+        if (settled) haptics.toggle() else settled = true
+    }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val thumbOffset by animateDpAsState(
@@ -127,13 +120,16 @@ fun AppSwitch(
         animationSpec = motion.thumbSpring(),
         label = "appSwitchStretch",
     )
+    // The track commits the new state before the thumb arrives. Reversed, the thumb would slide
+    // into a slot that still looked like the old one, and the two halves of the control would
+    // disagree for the length of the travel.
     val track by animateColorAsState(
         targetValue = when {
             !enabled -> onSurface.copy(alpha = AppAlpha.hairline)
             checked -> trackColor
             else -> onSurface.copy(alpha = 0.12f)
         },
-        animationSpec = tween(motion.quickMs),
+        animationSpec = tween(SWITCH_TRACK_MS),
         label = "appSwitchTrack",
     )
     Box(
@@ -148,34 +144,18 @@ fun AppSwitch(
                 enabled = enabled,
                 interactionSource = interaction,
                 indication = null,
-            ) { onCheckedChange(!checked) },
+            ) {
+                onCheckedChange(!checked)
+            },
     ) {
         Box(
             modifier = Modifier
                 .offset(x = if (checked) thumbOffset - stretch else thumbOffset, y = 2.dp)
                 .size(width = 27.dp + stretch, height = 27.dp)
                 .clip(CircleShape)
-                .background(Color.White),
+                .background(thumbColor),
         )
     }
-}
-
-/**
- * The tinted "quiet" button: accent at low alpha with the accent as its own
- * label, for secondary actions that must not compete with a filled button.
- *
- * The alpha is [AppAlpha.subtle]; the stronger [AppAlpha.tint] is a container
- * fill, and using both here is how two quiet buttons on one page end up with
- * different weights.
- */
-@Composable
-fun appTonalButtonColors(accent: Color = LocalAppColors.current.accent): ButtonColors {
-    return ButtonDefaults.buttonColors(
-        containerColor = accent.copy(alpha = AppAlpha.subtle),
-        contentColor = accent,
-        disabledContainerColor = accent.copy(alpha = AppAlpha.hairline),
-        disabledContentColor = accent.copy(alpha = AppAlpha.strong),
-    )
 }
 
 /**
@@ -238,7 +218,9 @@ fun appSegmentedControlColors(): SegmentedButtonColors {
     val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
     return SegmentedButtonDefaults.colors(
         activeContainerColor = accent,
-        activeContentColor = MaterialTheme.colorScheme.surface,
+        // Ink on the accent plate is onPrimary, not surface: the two match on the light
+        // theme and only onPrimary stays readable when the accent is a pale teal.
+        activeContentColor = MaterialTheme.colorScheme.onPrimary,
         activeBorderColor = accent,
         inactiveContainerColor = Color.Transparent,
         inactiveContentColor = onSurfaceVariant,
@@ -263,14 +245,33 @@ fun AppSegmentedControl(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    // The tick slides in and out with the selection. On a page that also carries switches the
+    // movement reads as a second kind of state change; a caller that wants only the plate to
+    // move can turn it off.
+    showCheckIcon: Boolean = true,
 ) {
+    val haptics = rememberHaptics()
     SingleChoiceSegmentedButtonRow(modifier = modifier.fillMaxWidth().padding(horizontal = AppSpacing.lg)) {
         options.forEachIndexed { index, label ->
+            val segmentSource = remember { MutableInteractionSource() }
             SegmentedButton(
                 selected = index == selectedIndex,
-                onClick = { onSelect(index) },
+                onClick = {
+                    // Re-selecting the current segment changes nothing, so it does not tick: a
+                    // control that answers a no-op teaches the hand that the tick means nothing.
+                    // The callback still runs, because a caller may use it to re-run a query.
+                    if (index != selectedIndex) haptics.select()
+                    onSelect(index)
+                },
                 shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
                 colors = appSegmentedControlColors(),
+                modifier = Modifier.pressScale(segmentSource, 0.96f),
+                interactionSource = segmentSource,
+                icon = if (showCheckIcon) {
+                    { SegmentedButtonDefaults.Icon(active = index == selectedIndex) }
+                } else {
+                    {}
+                },
                 label = { Text(label) },
             )
         }

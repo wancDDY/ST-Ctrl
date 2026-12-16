@@ -66,6 +66,25 @@ class BackupManager(private val context: Context) {
 
     fun hasPublicTreePermission(): Boolean = publicTree() != null
 
+    /**
+     * Makes a granted folder the active one.
+     *
+     * Returns false when the permission is gone: the folder was moved, deleted, or the grant was
+     * cleared with the app's data. Writing the uri anyway would leave the backup target pointing
+     * at a tree nothing can write to.
+     */
+    fun selectTree(uri: String): Boolean {
+        val flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val granted = runCatching {
+            context.contentResolver.takePersistableUriPermission(Uri.parse(uri), flags)
+        }.isSuccess
+        if (!granted) return false
+        com.tavern.app.console.SettingsState.setBackupTreeUri(context, uri)
+        com.tavern.app.console.SettingsState.setBackupLocation(context, "public")
+        return true
+    }
+
     fun persistTreePermission(uri: Uri) {
         val flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
             android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -88,7 +107,23 @@ class BackupManager(private val context: Context) {
         return row.optInt("count").takeIf { it > 0 }
     }
 
-    fun rememberFileCount(entry: BackupEntry, count: Int) {
+    /**
+     * The entry list of an archive, when the archive has not changed since it was read.
+     *
+     * Streaming a 600 MB zip to list its entries takes seconds, and that wait sat in front of a
+     * dialog the reader opens to look at one line of it.
+     */
+    fun cachedContents(entry: BackupEntry): List<String>? {
+        val row = readCountIndex().optJSONObject(entry.key) ?: return null
+        if (row.optLong("size") != entry.sizeBytes) return null
+        if (row.optLong("mtime") != entry.lastModified) return null
+        val list = row.optJSONArray("list") ?: return null
+        return buildList {
+            for (index in 0 until list.length()) add(list.optString(index))
+        }
+    }
+
+    fun rememberFileCount(entry: BackupEntry, count: Int, contents: List<String>? = null) {
         if (count <= 0) return
         synchronized(countLock) {
             val index = readCountIndex()
@@ -96,10 +131,18 @@ class BackupManager(private val context: Context) {
                 put("size", entry.sizeBytes)
                 put("mtime", entry.lastModified)
                 put("count", count)
+                if (contents != null) {
+                    val list = org.json.JSONArray()
+                    contents.forEach { list.put(it) }
+                    put("list", list)
+                }
             })
             try {
                 countIndexFile().writeText(index.toString())
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                // The index only feeds the "N files" line on a backup row; a failed write leaves
+                // the previous number in place, which reads as a stale count rather than an error.
+                Log.w(TAG, "backup count index write failed: ${error.message}")
             }
         }
     }
@@ -130,6 +173,10 @@ class BackupManager(private val context: Context) {
 
             publicTree()?.listFiles()
                 ?.filter { it.isFile && it.name?.endsWith(".zip", ignoreCase = true) == true }
+                // The folder belongs to the reader, and anything can end up in it: a camera export
+                // sat in this list and offered itself for restore. A zip is one of ours only if it
+                // carries the data/ tree every backup writes.
+                ?.filter { looksLikeBackup(it.uri) }
                 ?.forEach { doc ->
                     val name = doc.name ?: return@forEach
                     entries += BackupEntry(
@@ -145,6 +192,32 @@ class BackupManager(private val context: Context) {
             entries.distinctBy { it.first.key }
                 .sortedByDescending { it.first.lastModified }
         }
+
+    /**
+     * Whether a zip in the shared folder is one of ours.
+     *
+     * Checked by content, not by name: a backup renamed by hand is still a backup, and a camera
+     * export called 2026-12-06_17-23-38 is still not one. Stops at the first data/ entry, so a real
+     * backup costs one header read rather than a pass over a gigabyte.
+     */
+    private fun looksLikeBackup(uri: android.net.Uri): Boolean = try {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            ZipInputStream(BufferedInputStream(input)).use { zis ->
+                var entry = zis.nextEntry
+                var found = false
+                while (entry != null) {
+                    if (!entry.isDirectory && entry.name?.startsWith("data/") == true) {
+                        found = true
+                        break
+                    }
+                    entry = zis.nextEntry
+                }
+                found
+            }
+        } ?: false
+    } catch (_: Exception) {
+        false
+    }
 
     private fun quickMetadata(size: Long, lastModified: Long, source: String) =
         BackupMetadata(
@@ -212,6 +285,9 @@ class BackupManager(private val context: Context) {
                     }
                 }
             } catch (_: Exception) {}
+            // Written here so the next open of the same archive is a map lookup. The size and
+            // modification time decide whether it still applies.
+            if (entries.isNotEmpty()) rememberFileCount(entry, entries.size, entries)
             entries
         }
 
@@ -309,6 +385,14 @@ class BackupManager(private val context: Context) {
         // inside the same Node process.
         BackupState.begin("正在创建备份…")
         BackupState.setDetail("压缩中…")
+        // A memory pass and a reply being written both write into the tree this walk reads. The
+        // copy still starts — which writer wins is decided by the read that comes up short — so
+        // the reader is told what the risk is before it happens, not only as a cancelled run.
+        if (com.tavern.app.console.MemoryTaskState.busy ||
+            com.tavern.app.console.GenerationState.busy()
+        ) {
+            BackupState.appendLog("记忆整理或正在生成的回复仍在写入，压缩中可能因此取消；写入结束后再发起备份")
+        }
         var tempFile: File? = null
         try {
             val dataDir = File(coreDir, "data")
@@ -436,6 +520,9 @@ class BackupManager(private val context: Context) {
                 }
 
                 items.forEachIndexed { index, item ->
+                    // Between files, never inside one: a half-written entry is the one thing a zip
+                    // cannot recover from, and the whole archive is discarded below.
+                    if (BackupState.cancelRequested) throw IOException(BackupState.CANCELLED_MESSAGE)
                     val entry = ZipEntry(item.entryName)
                     // Carry the original modification time: a restore should not rewrite
                     // every date in the user's data with the restore time.
@@ -451,11 +538,18 @@ class BackupManager(private val context: Context) {
                         val written = try {
                             item.file.inputStream().use { it.copyTo(zos) }
                         } catch (error: IOException) {
-                            throw IOException("「${item.file.name}」读取中断，本次备份已取消", error)
+                            throw IOException(
+                                "「${item.file.name}」读取中断，本次备份已取消。" +
+                                    "文件可能正被整理记忆或正在生成的回复写入，" +
+                                    "等写入结束后再发起备份",
+                                error,
+                            )
                         }
                         if (written != expected) {
                             throw IOException(
-                                "「${item.file.name}」在压缩时被改写，本次备份已取消，请稍后再试"
+                                "「${item.file.name}」在压缩时被改写，本次备份已取消。" +
+                                    "整理记忆或正在生成的回复可能正在写入这个文件，" +
+                                    "等写入结束后再发起备份"
                             )
                         }
                     }

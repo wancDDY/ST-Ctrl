@@ -65,7 +65,7 @@ fun StorageScreen(
     var loadError by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         loadError = false
-        val result = viewModel.refreshStorageInfo()
+        val result = viewModel.refreshStorageInfo(force = true)
         if (result.coreSize < 0) loadError = true
     }
 
@@ -86,7 +86,7 @@ fun StorageScreen(
                     TextButton(onClick = {
                         scope.launch {
                             loadError = false
-                            viewModel.refreshStorageInfo()
+                            viewModel.refreshStorageInfo(force = true)
                         }
                     }) {
                         Text("重试", style = MaterialTheme.typography.labelLarge)

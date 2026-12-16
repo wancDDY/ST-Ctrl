@@ -88,7 +88,7 @@ ST-Patcher/test/.auth-test/
 # The workspace archive the reader manages by hand: the live backup mirror, the release
 # staging copy with its own git history, apk archives and local backup zips. None of them
 # is source; each is regenerated or moved in from the Desktop by the reader.
-/cc-backup-v2.0.0.5/
+/cc-backup-v2.2.0/
 /st-ctrl/
 /desktop-archive/
 /local-backups/
@@ -108,7 +108,6 @@ ST-Patcher/test/.auth-test/
 /.preset.json
 /ss2.json
 /sel.json
-/ss.json
 /li5.json
 /li-final.json
 
@@ -120,6 +119,11 @@ ST-Patcher/test/.auth-test/
 # bundles it; the bytes are not source and do not diff.
 tavern-app/app/models/
 
-# Offline Maven cache for --offline builds. Gradle regenerates it from the repositories on the
-# first online run, so it is a local convenience rather than part of the tree.
+# Offline Maven mirror for --offline builds. Nothing regenerates it: the artifacts have to be
+# fetched once by hand (see local-repo/README.md), so it is a local convenience, not part of the
+# tree.
 tavern-app/local-repo/
+
+# Local agent scratch: device backups, evaluation archives, model config. Some of it holds
+# credentials and chat content, so none of it belongs in the repository.
+.workbuddy-ai/

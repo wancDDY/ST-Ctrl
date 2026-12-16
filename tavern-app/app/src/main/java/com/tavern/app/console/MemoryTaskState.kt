@@ -13,12 +13,6 @@ import kotlinx.coroutines.withContext
 import com.tavern.app.node.NodeState
 
 /**
- * A memory pass runs for minutes, and the reader is free to walk away from the page while it
- * works. Its state therefore lives here rather than in a composable: leaving the screen must not
- * cancel the pass, and the console's task island reads the same flow so progress stays visible
- * from anywhere in the app.
- */
-/**
  * The identity of one chat.
  *
  * The tavern files a chat under a name inside a character's folder, so a name on its own does not
@@ -28,6 +22,12 @@ import com.tavern.app.node.NodeState
  */
 fun memoryChatKey(characterId: String, chatId: String): String = characterId + "/" + chatId
 
+/**
+ * A memory pass runs for minutes, and the reader is free to walk away from the page while it
+ * works. Its state therefore lives here rather than in a composable: leaving the screen must not
+ * cancel the pass, and the console's task island reads the same flow so progress stays visible
+ * from anywhere in the app.
+ */
 object MemoryTaskState {
     /** Scope key for a dispatch that was not narrowed to one chat. */
     const val ALL_CHATS = "all"
@@ -87,9 +87,9 @@ object MemoryTaskState {
                     _running.value = Running(scopeKey, chatTitle, detail)
                 }
             } catch (exception: Exception) {
-                // Creating a backup and updating the core both stop Node on purpose, and that takes
-                // a running pass with it. Reporting the raw failure would read as a fault in the
-                // pass itself, so the service state decides what this message says.
+                // A pass reads through the core, so a core that stopped takes the pass with it.
+                // Reporting the raw failure would read as a fault in the pass itself, so the
+                // service state decides what this message says.
                 val serviceStopped = NodeState.state.value != NodeState.State.RUNNING
                 Finished(
                     scopeKey,
@@ -106,6 +106,19 @@ object MemoryTaskState {
 
     fun clearFinished() {
         _finished.value = null
+    }
+
+    /**
+     * Ends the island's claim that a pass is running.
+     *
+     * The pass itself stops at its next batch — a request already sent cannot be recalled — but the
+     * reader asked for it to stop, and an island that stays up until the answer arrives reads as the
+     * stop having been ignored. Its own outcome replaces this one when it returns.
+     */
+    fun cancel() {
+        val current = _running.value ?: return
+        _running.value = null
+        _finished.value = Finished(current.scopeKey, current.chatTitle, false, "已停止整理")
     }
 }
 
@@ -195,13 +208,13 @@ suspend fun runMemoryDispatch(
 }
 
 /**
- * How a failed pass is reported. Creating a backup and updating the core both stop Node on
- * purpose, and that takes a running pass with it; the raw failure would read as a fault in the
- * pass itself.
+ * How a failed pass is reported. A pass reads through the core, so it ends when the core goes
+ * down; the raw failure would read as a fault in the pass itself, and the service state is the
+ * part the reader can act on.
  */
 fun memoryTaskFailureText(serviceStopped: Boolean, message: String?): String =
     if (serviceStopped) {
-        "核心服务已停止（创建备份或更新核心时会这样），本次整理已中断；服务恢复后可以再整理。"
+        "核心服务已停止，本次整理已中断；服务恢复后可以再整理。"
     } else {
         message ?: "整理未完成"
     }

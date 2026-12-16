@@ -13,11 +13,11 @@ data class BackupScope(
     val chats: Boolean = true,
     /** Installed extensions, including their per-extension data. */
     val extensions: Boolean = true,
-    /** The core's config.yaml. */
+    /** The core's config.yaml. Shares one switch with [appSettings] in the UI. */
     val coreConfig: Boolean = true,
     /** The card library under app-private storage, with folders and version labels. */
     val library: Boolean = true,
-    /** Theme, port, switches and the backup schedule. */
+    /** Theme, port, switches and the backup schedule. Shares one switch with [coreConfig]. */
     val appSettings: Boolean = true,
     /** Keys inside settings and secrets files. */
     val apiKeys: Boolean = true,

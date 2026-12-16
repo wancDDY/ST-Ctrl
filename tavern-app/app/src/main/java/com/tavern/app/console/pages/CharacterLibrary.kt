@@ -14,7 +14,6 @@ import java.util.UUID
 import java.util.zip.CRC32
 import org.json.JSONArray
 import org.json.JSONObject
-import com.tavern.app.util.AssetExtractor
 
 /**
  * Character card library. One directory per character card under the app-private
@@ -63,6 +62,15 @@ internal data class LibraryCard(
     /** Every version of this folder added up; what deleting the folder would free. */
     val sizeBytes: Long = 0L,
 ) {
+    /** Which of the three kinds this folder holds; older folders carry no kind and are cards. */
+    val kind: String get() = meta.optString("kind", KIND_CARD)
+
+    /** A folder holding a preset rather than a character card: it deploys to another place. */
+    val isPreset: Boolean get() = kind == KIND_PRESET
+
+    /** A world book: one json in the core's own world directory. */
+    val isWorld: Boolean get() = kind == KIND_WORLD
+
     /**
      * Versions the core currently holds.
      *
@@ -93,13 +101,13 @@ internal data class LibraryCard(
 
 internal fun libraryRoot(ctx: Context): File = File(ctx.filesDir, CHARACTER_LIBRARY_DIR)
 
-private fun cardsDir(ctx: Context): File = File(libraryRoot(ctx), "cards")
+internal fun cardsDir(ctx: Context): File = File(libraryRoot(ctx), "cards")
 
 internal fun cardDir(ctx: Context, id: String): File = File(cardsDir(ctx), id)
 
 private fun versionsDir(ctx: Context, cardId: String): File = File(cardDir(ctx, cardId), "versions")
 
-private fun versionDir(ctx: Context, cardId: String, versionId: String): File =
+internal fun versionDir(ctx: Context, cardId: String, versionId: String): File =
     File(versionsDir(ctx, cardId), versionId)
 
 /** Persists a meta file (entry or version) into its directory. */
@@ -175,13 +183,95 @@ internal fun importDefaultsOf(json: JSONObject, fileName: String): ImportDefault
     return ImportDefaults(name, version)
 }
 
+/** The three kinds of thing the shelf holds, as written into a folder's meta. */
+internal const val KIND_CARD = "card"
+internal const val KIND_PRESET = "preset"
+internal const val KIND_WORLD = "world"
+
+private val PRESET_FOLDERS = listOf(
+    "openai settings", "textgen settings", "koboldai settings", "novelai settings",
+    "instruct", "context", "sysprompt", "reasoning",
+)
+
+/**
+ * What an entry of an archive is, read from the folder it came in.
+ *
+ * A backup of the whole core carries characters, world books and every kind of preset in the
+ * directories the core itself uses, so the path answers the question before the content does.
+ * Null means the entry is not something the shelf stores — a chat, a settings file, an avatar.
+ */
+internal fun libraryKindOfPath(path: String, json: JSONObject?): String? {
+    val flat = path.replace('\\', '/').lowercase()
+    if (flat.startsWith("__macosx/")) return null
+    val leaf = flat.substringAfterLast('/')
+    if (leaf == "settings.json" || leaf == "backup.json" || leaf == "secrets.json") return null
+    if (listOf("/chats/", "/group chats/", "/backups/", "/vectors/", "/assets/", "/backgrounds/")
+            .any { flat.contains(it) }) {
+        return null
+    }
+    if (flat.contains("/worlds/")) return KIND_WORLD
+    if (flat.contains("/characters/")) return KIND_CARD
+    if (PRESET_FOLDERS.any { flat.contains("/$it/") }) return KIND_PRESET
+    if (json != null) {
+        if (json.optJSONObject("entries") != null) return KIND_WORLD
+        if (presetKindOf(json) != null) return KIND_PRESET
+        if (json.has("first_mes") || json.has("description")) return KIND_CARD
+    }
+    return if (leaf.endsWith(".png")) KIND_CARD else null
+}
+
+/**
+ * The tavern keeps one folder per kind of preset, and a deploy has to land in the right one:
+ * the preset editor reads each list from its own directory, so a chat-completion preset written
+ * into the text-completion folder is invisible where it is needed.
+ *
+ * The kind is read from the fields the preset editor itself writes. Sampling keys are the ones
+ * that separate kobold, novel and textgen; the prompt-shaped kinds are separated first because
+ * they carry almost nothing else.
+ */
+internal fun presetFolderOf(json: JSONObject): String? = when {
+    json.has("story_string") || json.has("chat_start") || json.has("example_separator") -> "context"
+    json.has("input_sequence") || json.has("output_sequence") ||
+        json.has("system_sequence") || json.has("last_input_sequence") -> "instruct"
+    json.has("post_history") -> "sysprompt"
+    json.has("prefix") && json.has("suffix") && json.has("separator") &&
+        !json.has("temp") && !json.has("max_context") -> "reasoning"
+    json.has("sampler_order") || json.has("mirostat") || json.has("tfs") ||
+        json.has("top_a") || json.has("rep_pen_slope") -> "KoboldAI Settings"
+    json.has("math1_temp") || json.has("repetition_penalty_frequency") ||
+        json.has("phrase_rep_pen") || json.has("order") && json.has("max_context") -> "NovelAI Settings"
+    json.has("dry_multiplier") || json.has("dynatemp") || json.has("encoder_rep_pen") ||
+        json.has("epsilon_cutoff") || json.has("sampler_priority") || json.has("genamt") -> "TextGen Settings"
+    json.has("prompts") || json.has("prompt_order") || json.has("prompt_manager") ||
+        json.has("chat_completion_source") || json.has("openai_model") ||
+        json.has("temperature") -> "OpenAI Settings"
+    json.has("content") -> "sysprompt"
+    else -> null
+}
+
+/**
+ * Whether a JSON file is a preset rather than a character card.
+ *
+ * Both are JSON. A file carrying a description or a first message is a card whatever else it
+ * holds; anything the preset editor can file under one of its folders is a preset.
+ */
+internal fun presetKindOf(json: JSONObject): String? {
+    val data = json.optJSONObject("data")
+    val looksLikeCard = json.has("first_mes") || json.has("description") ||
+        json.has("personality") || data?.has("name") == true
+    if (looksLikeCard) return null
+    return presetFolderOf(json)?.let { "preset" }
+}
+
 /** The folder whose display name folds to [name]; what an edited name is asking for. */
-internal fun findEntryByNameAt(cardsDir: File, name: String): String? {
+internal fun findEntryByNameAt(cardsDir: File, name: String, kind: String = KIND_CARD): String? {
     val key = normalizeCardName(name)
     if (key.isBlank()) return null
     return cardsDir.listFiles()?.firstOrNull { dir ->
-        dir.isDirectory && runCatching {
-            normalizeCardName(JSONObject(File(dir, "meta.json").readText()).optString("name", "")) == key
+        if (!dir.isDirectory) return@firstOrNull false
+        runCatching {
+            val meta = JSONObject(File(dir, "meta.json").readText())
+            meta.optString("kind", KIND_CARD) == kind && normalizeCardName(meta.optString("name", "")) == key
         }.getOrDefault(false)
     }?.name
 }
@@ -192,7 +282,7 @@ internal fun findEntryByNameAt(cardsDir: File, name: String): String? {
  * is clearly the same character joins its folder. Returns the entry id and how
  * it was matched, or null to create a new folder.
  */
-internal fun findMatchingEntryAt(cardsDir: File, json: JSONObject): Pair<String, String>? {
+internal fun findMatchingEntryAt(cardsDir: File, json: JSONObject, kind: String = KIND_CARD): Pair<String, String>? {
     // A v2 card keeps its name under data; reading only the top level made every v2 import
     // fall through to the fingerprint, which is blank for most cards.
     val nameKey = normalizeCardName(importDefaultsOf(json, "").name)
@@ -236,7 +326,7 @@ internal fun cardJsonOf(file: File): JSONObject? =
         parseCharCard(file)
     }
 
-private fun safeCoreName(name: String): String =
+internal fun safeCoreName(name: String): String =
     name.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().takeIf { it.isNotBlank() } ?: "character"
 
 /**
@@ -329,7 +419,7 @@ internal fun namesAnotherVersion(name: String, card: LibraryCard, version: Libra
     }
 }
 
-private fun rememberCoreFileName(cardsDir: File, card: LibraryCard, name: String) {
+internal fun rememberCoreFileName(cardsDir: File, card: LibraryCard, name: String) {
     // Read the file rather than the in-memory copy: a rename may have touched the
     // same meta since the folder was loaded, and writing the stale object back
     // would undo it.
@@ -381,7 +471,7 @@ private fun claimedCoreNames(cardsDir: File, exceptId: String): Set<String> {
     return names
 }
 
-private fun metaOf(file: File): JSONObject? =
+internal fun metaOf(file: File): JSONObject? =
     if (file.isFile) runCatching { JSONObject(file.readText()) }.getOrNull() else null
 
 /**
@@ -462,6 +552,9 @@ internal fun migrateCoreCardsAt(cardsDir: File, charsDir: File): Int {
         val name = cardJsonOf(file)?.optString("name", "")
             ?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
         if (file.name.lowercase() in known) return@forEach
+        // A folder under this name already holds the card: pulling the core copy in would show
+        // the same character twice, which is exactly what the shelf is keyed to prevent.
+        if (libraryHasName(cardsDir, name)) return@forEach
         val id = UUID.randomUUID().toString()
         val dir = File(cardsDir, id)
         if (!dir.mkdirs()) return@forEach
@@ -602,8 +695,26 @@ internal fun loadLibraryAt(cards: File, charsDir: File): List<LibraryCard> {
                 val body = File(vDir, cardBodyName(format))
                 if (!body.isFile) return@mapNotNull null
                 val coreName = vMeta.optString("coreFileName", "")
-                val coreFile = if (coreName.isNotBlank()) File(charsDir, coreName) else null
-                val installed = vMeta.optString("coreStatus") == "installed" && coreFile?.isFile == true
+                // A preset is not filed among the characters: it lives in the folder its own
+                // editor reads, so the file has to be looked for there.
+                val presetFolder = vMeta.optString("coreFolder", "")
+                val coreFile = when {
+                    coreName.isBlank() -> null
+                    presetFolder.isNotBlank() -> File(File(charsDir.parentFile, presetFolder), coreName)
+                    else -> File(charsDir, coreName)
+                }
+                // The recorded file name is where the deploy put it, but the preset editor writes
+                // a preset back under the name inside the file, so an edited preset keeps its
+                // contents and loses its name. The status is read from what is in the folder.
+                val installed = vMeta.optString("coreStatus") == "installed" && run {
+                    if (coreFile?.isFile == true) return@run true
+                    if (coreName.isBlank()) return@run false
+                    val folder = presetFolder.ifBlank {
+                        cardJsonOf(body)?.let { presetFolderOf(it) } ?: ""
+                    }
+                    if (folder.isBlank()) return@run false
+                    deployedFileNamed(File(charsDir.parentFile, folder), coreName) != null
+                }
                 LibraryVersion(
                     id = vMeta.optString("id", vDir.name),
                     name = vMeta.optString("name", body.nameWithoutExtension),
@@ -627,6 +738,129 @@ internal fun loadLibraryAt(cards: File, charsDir: File): List<LibraryCard> {
         )
     } ?: emptyList()
 }
+
+/**
+ * Folds folders that ended up carrying one name into the first of them.
+ *
+ * A folder is keyed by its display name, but two can still appear: a migration that pulled a core
+ * character in while the folder it belonged to was recorded under another name, or an import whose
+ * name compared unequal for a reason the fold does not cover. The reader then sees one card twice,
+ * with the same version inside each copy.
+ *
+ * Versions move with their ids, so nothing has to be re-imported; the emptied folder is removed
+ * only after every version inside it has landed somewhere. Returns how many folders went away.
+ */
+internal fun mergeDuplicateFoldersAt(cardsDir: File): Int {
+    if (!cardsDir.exists()) return 0
+    val dirs = cardsDir.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name } ?: return 0
+    val keepers = LinkedHashMap<String, File>()
+    var merged = 0
+    for (dir in dirs) {
+        val meta = runCatching { JSONObject(File(dir, "meta.json").readText()) }.getOrNull() ?: continue
+        // Kind is part of the key: a world book and a card can share a name, and folding them
+        // would keep whichever folder came first and hand its kind to the other one's versions.
+        val key = meta.optString("kind", KIND_CARD) + "|" + normalizeCardName(meta.optString("name", dir.name))
+        if (key.substringAfter('|').isBlank()) continue
+        val keeper = keepers[key]
+        if (keeper == null) {
+            keepers[key] = dir
+            continue
+        }
+        if (foldFolderInto(keeper, dir)) merged++
+    }
+    return merged
+}
+
+/** Moves [other]'s versions into [keeper]; true when the emptied folder was removed. */
+private fun foldFolderInto(keeper: File, other: File): Boolean {
+    val keeperVersions = File(keeper, "versions").apply { mkdirs() }
+    val taken = keeperVersions.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+    File(other, "versions").listFiles()?.forEach { version ->
+        if (!version.isDirectory || version.name in taken) return@forEach
+        val target = File(keeperVersions, version.name)
+        if (!version.renameTo(target)) {
+            runCatching { version.copyRecursively(target, overwrite = false) }
+        }
+    }
+    val left = File(other, "versions").listFiles()?.count { it.isDirectory } ?: 0
+    // A version that could not be moved stays where it is: losing a card to a tidy-up is worse
+    // than showing a duplicate for one more round.
+    if (left > 0) return false
+    // The folder that was folded in may have held a copy of a version already here; both now sit
+    // in one folder and would read as two rows of the same thing.
+    duplicateVersionIdsAt(keeper.parentFile ?: keeper, keeper.name).forEach { id ->
+        File(keeperVersions, id).deleteRecursively()
+    }
+    return other.deleteRecursively()
+}
+
+internal fun mergeDuplicateFolders(ctx: Context): Int = mergeDuplicateFoldersAt(cardsDir(ctx))
+
+/**
+ * Removes versions that say exactly what a sibling in the same folder already says.
+ *
+ * Two copies of one file can land in a folder before the duplicate check compared content, and a
+ * merge folds a folder in without looking inside. The cleanup runs once per library: the digest of
+ * every body is not something to compute in front of the list on every visit.
+ */
+internal fun cleanDuplicateVersionsAt(cardsDir: File): Int {
+    if (!cardsDir.exists()) return 0
+    val marker = File(cardsDir, ".dedupe-v1")
+    if (marker.isFile) return 0
+    var removed = 0
+    cardsDir.listFiles()?.forEach { dir ->
+        if (!dir.isDirectory) return@forEach
+        duplicateVersionIdsAt(cardsDir, dir.name).forEach { versionId ->
+            if (File(File(dir, "versions"), versionId).deleteRecursively()) removed++
+        }
+    }
+    runCatching { marker.writeText("1") }
+    return removed
+}
+
+internal fun cleanDuplicateVersions(ctx: Context): Int = cleanDuplicateVersionsAt(cardsDir(ctx))
+
+
+/**
+ * Marks folders that were imported before the shelf had more than one kind.
+ *
+ * Those files went in as cards, because a json file was a card. The body is still on disk, so the
+ * classification runs once over the folders that carry no kind yet and writes the answer where the
+ * next read will find it. A world book is recognised by its `entries` map, a preset by the fields
+ * its editor writes; anything else stays a card.
+ */
+internal fun reclassifyFoldersAt(cardsDir: File): Int {
+    if (!cardsDir.exists()) return 0
+    // Once per library. Re-reading every body on each visit would put a hundred file parses in
+    // front of the list for an answer that was already computed.
+    val marker = File(cardsDir, ".kinds-v2")
+    if (marker.isFile) return 0
+    var changed = 0
+    cardsDir.listFiles()?.forEach { dir ->
+        if (!dir.isDirectory) return@forEach
+        val metaFile = File(dir, "meta.json")
+        val meta = runCatching { JSONObject(metaFile.readText()) }.getOrNull() ?: return@forEach
+        val versions = File(dir, "versions").listFiles()?.filter { it.isDirectory } ?: return@forEach
+        if (versions.isEmpty()) return@forEach
+        val body = File(versions.last(), "card.json").takeIf { it.isFile }
+            ?: versions.last().listFiles()?.firstOrNull { it.isFile && it.extension == "json" }
+            ?: return@forEach
+        val json = runCatching { JSONObject(body.readText()) }.getOrNull() ?: return@forEach
+        val kind = when {
+            json.optJSONObject("entries") != null -> KIND_WORLD
+            presetKindOf(json) != null -> KIND_PRESET
+            else -> KIND_CARD
+        }
+        if (meta.optString("kind", KIND_CARD) == kind) return@forEach
+        meta.put("kind", kind)
+        if (writeCardMeta(dir, meta)) changed++
+    }
+    runCatching { marker.writeText("1") }
+    return changed
+}
+
+internal fun reclassifyFolders(ctx: Context): Int = reclassifyFoldersAt(cardsDir(ctx))
+
 
 /**
  * The label a new version gets when the card carries none: one past the highest
@@ -707,9 +941,87 @@ internal fun sha256Of(file: File): String {
 }
 
 /**
- * True when any version body already in the folder is byte-identical to [src].
- * The same card imported twice must not grow duplicate versions in the folder.
+ * What the library contains, read once.
+ *
+ * Routing an import asks three questions per file: does a folder already carry this name, does a
+ * folder already carry this content, and does one already hold this exact body. Answering them
+ * from disk re-reads and re-parses every card body for every file, so a hundred-card archive is a
+ * hundred passes over a hundred pngs. The index answers all three from memory and keeps itself
+ * current as the batch writes.
+ *
+ * Folders are matched per kind: a world book and a card can share a name and stay apart.
  */
+internal class LibraryIndex {
+    private val names = HashMap<String, MutableSet<String>>()
+    private val features = ArrayList<Triple<String, String, String>>()
+    private val digests = HashMap<String, MutableSet<String>>()
+    private val digestOwners = HashMap<String, String>()
+
+    fun findByName(kind: String, nameKey: String): String? {
+        if (nameKey.isBlank()) return null
+        return names[kind + "|" + nameKey]?.firstOrNull()
+    }
+
+    fun findByFeature(kind: String, feature: String): String? {
+        if (feature.isBlank()) return null
+        return features.firstOrNull { it.first == kind && it.second == feature }?.third
+    }
+
+    fun holdsDigest(entryId: String, digest: String): Boolean =
+        digests[entryId]?.contains(digest) == true
+
+    /** The folder that holds this body under any kind; what keeps a copy from starting a second. */
+    fun ownerOf(digest: String): String? = digestOwners[digest]
+
+    fun addFolder(entryId: String, kind: String, nameKey: String, feature: String, digest: String) {
+        if (nameKey.isNotBlank()) {
+            names.getOrPut(kind + "|" + nameKey) { LinkedHashSet() }.add(entryId)
+        }
+        if (feature.isNotBlank()) features.add(Triple(kind, feature, entryId))
+        digests.getOrPut(entryId) { LinkedHashSet() }.add(digest)
+        digestOwners.putIfAbsent(digest, entryId)
+    }
+
+    fun addVersion(entryId: String, digest: String, feature: String, kind: String) {
+        digests.getOrPut(entryId) { LinkedHashSet() }.add(digest)
+        digestOwners.putIfAbsent(digest, entryId)
+        if (feature.isNotBlank() && features.none { it.third == entryId && it.second == feature }) {
+            features.add(Triple(kind, feature, entryId))
+        }
+    }
+}
+
+/** Reads every folder once. Bodies are parsed here, not per import. */
+internal fun buildLibraryIndex(cardsDir: File): LibraryIndex {
+    val index = LibraryIndex()
+    cardsDir.listFiles()?.forEach { dir ->
+        if (!dir.isDirectory) return@forEach
+        val meta = runCatching { JSONObject(File(dir, "meta.json").readText()) }.getOrNull()
+            ?: return@forEach
+        val kind = meta.optString("kind", KIND_CARD)
+        val nameKey = normalizeCardName(meta.optString("name", dir.name))
+        var feature = ""
+        var first = true
+        File(dir, "versions").listFiles()?.forEach { vDir ->
+            if (!vDir.isDirectory) return@forEach
+            val vMeta = runCatching { JSONObject(File(vDir, "meta.json").readText()) }.getOrNull()
+                ?: return@forEach
+            val body = File(vDir, cardBodyName(vMeta.optString("format", "png")))
+            val json = if (body.isFile) cardJsonOf(body) else null
+            val digest = json?.let { payloadDigest(it) } ?: return@forEach
+            val cardFeature = json.let { cardFeatureOf(it) }
+            if (first) {
+                feature = cardFeature
+                index.addFolder(dir.name, kind, nameKey, feature, digest)
+                first = false
+            } else {
+                index.addVersion(dir.name, digest, cardFeature, kind)
+            }
+        }
+    }
+    return index
+}
+
 /**
  * True when the folder already holds this card, whatever its picture looks like.
  *
@@ -764,10 +1076,12 @@ internal fun resolveImportTarget(
     json: JSONObject,
     editedName: String?,
     cardName: String = importDefaultsOf(json, "").name,
+    kind: String = KIND_CARD,
 ): Pair<String, String>? {
-    val edited = editedName?.trim()?.takeIf { it.isNotBlank() } ?: return findMatchingEntryAt(cardsDir, json)
-    if (normalizeCardName(edited) == normalizeCardName(cardName)) return findMatchingEntryAt(cardsDir, json)
-    return findEntryByNameAt(cardsDir, edited)?.let { it to "name" }
+    val edited = editedName?.trim()?.takeIf { it.isNotBlank() }
+        ?: return findMatchingEntryAt(cardsDir, json, kind)
+    if (normalizeCardName(edited) == normalizeCardName(cardName)) return findMatchingEntryAt(cardsDir, json, kind)
+    return findEntryByNameAt(cardsDir, edited, kind)?.let { it to "name" }
 }
 
 /**
@@ -786,7 +1100,8 @@ internal fun importCardIntoLibrary(
     src: File,
     preferredName: String? = null,
     versionLabel: String = "",
-): ImportOutcome = importCardIntoLibraryAt(cardsDir(ctx), src, preferredName, versionLabel)
+    kindHint: String? = null,
+): ImportOutcome = importCardIntoLibraryAt(cardsDir(ctx), src, preferredName, versionLabel, kindHint)
 
 /**
  * The import itself, on a plain directory.
@@ -799,14 +1114,28 @@ internal fun importCardIntoLibraryAt(
     src: File,
     preferredName: String? = null,
     versionLabel: String = "",
+    kindHint: String? = null,
+    index: LibraryIndex? = null,
 ): ImportOutcome {
     val format = if (src.extension.equals("json", ignoreCase = true)) "json" else "png"
     val json = cardJsonOf(src) ?: return ImportOutcome.ParseFailed
     val defaults = importDefaultsOf(json, src.name)
     val edited = preferredName?.trim()?.takeIf { it.isNotBlank() }
     val name = edited ?: defaults.name.ifBlank { src.nameWithoutExtension }
-    val match = resolveImportTarget(cardsDir, json, edited, defaults.name)
-    val targetId = match?.first
+    // A world book has no fields that say so; the archive path is the only statement of it, and
+    // it arrives as the hint. Everything else is read from the file.
+    val kind = kindHint ?: if (presetKindOf(json) != null) KIND_PRESET else KIND_CARD
+    // One read of the library per batch; asking the disk per file is what made a hundred-card
+    // archive take minutes, because every question re-parsed every card body.
+    val lib = index ?: buildLibraryIndex(cardsDir)
+    val digest = payloadDigest(json)
+    val feature = cardFeatureOf(json)
+    val cardNameKey = normalizeCardName(defaults.name)
+    val targetId = if (edited != null && normalizeCardName(edited) != cardNameKey) {
+        lib.findByName(kind, normalizeCardName(edited))
+    } else {
+        lib.findByName(kind, cardNameKey) ?: lib.findByFeature(kind, feature)
+    }
     // A card that carries no version still gets one, so the folder reads as a
     // sequence instead of a pile of rows labelled nothing.
     val existingLabels = targetId?.let { versionLabelsAt(cardsDir, it) } ?: emptyList()
@@ -824,7 +1153,7 @@ internal fun importCardIntoLibraryAt(
     val rawVersionName = src.nameWithoutExtension
     val versionName = if (rawVersionName == "import-card") name else rawVersionName
     if (targetId != null) {
-        if (hasSameCardAt(cardsDir, targetId, json)) {
+        if (lib.holdsDigest(targetId, digest)) {
             return ImportOutcome.Duplicate(targetId, name, versionName)
         }
         val vDir = File(File(cardsDir, targetId), "versions/$versionId")
@@ -840,7 +1169,14 @@ internal fun importCardIntoLibraryAt(
             .put("importedAt", System.currentTimeMillis())
         if (label.isNotBlank()) vMeta.put("version", label)
         if (!writeCardMeta(vDir, vMeta)) return ImportOutcome.ParseFailed
-        return ImportOutcome.Ok(targetId, name, versionId, versionName, label, isNewEntry = false, matchedBy = match.second)
+        lib.addVersion(targetId, digest, feature, kind)
+        val matchedBy = if (lib.findByName(kind, cardNameKey) == targetId) "name" else "feature"
+        return ImportOutcome.Ok(targetId, name, versionId, versionName, label, isNewEntry = false, matchedBy = matchedBy)
+    }
+    // Nothing matched by name, but the body may still be here under another folder or another
+    // kind. Copying it again would produce a second row that says the same thing.
+    lib.ownerOf(digest)?.let { existing ->
+        return ImportOutcome.Duplicate(existing, name, versionName)
     }
     val id = UUID.randomUUID().toString()
     val dir = File(cardsDir, id)
@@ -851,6 +1187,7 @@ internal fun importCardIntoLibraryAt(
     if (!src.copyTo(body, overwrite = true).isFile) return ImportOutcome.ParseFailed
     val entryMeta = JSONObject()
         .put("id", id)
+        .put("kind", kind)
         .put("name", name)
         .put("createdAt", System.currentTimeMillis())
     if (!writeCardMeta(dir, entryMeta)) return ImportOutcome.ParseFailed
@@ -863,6 +1200,7 @@ internal fun importCardIntoLibraryAt(
         .put("importedAt", System.currentTimeMillis())
     if (label.isNotBlank()) vMeta.put("version", label)
     if (!writeCardMeta(vDir, vMeta)) return ImportOutcome.ParseFailed
+    lib.addFolder(id, kind, normalizeCardName(name), feature, digest)
     return ImportOutcome.Ok(id, name, versionId, versionName, label, isNewEntry = true, matchedBy = null)
 }
 
@@ -939,266 +1277,6 @@ internal fun setCoverVersionAt(cardsDir: File, cardId: String, versionId: String
     return writeCardMeta(dir, meta)
 }
 
-internal fun deployVersion(ctx: Context, card: LibraryCard, version: LibraryVersion, coreDir: File): Boolean {
-    val deployed = deployVersionAt(cardsDir(ctx), card, version, coreDir)
-    if (deployed) {
-        version.meta.optString("coreFileName").takeIf { it.isNotBlank() }?.let {
-            CharacterDeploymentNotice.mark(ctx, it, card.name)
-        }
-    }
-    return deployed
-}
-
-/** The name [version] would deploy under; the confirmation dialog names it before writing. */
-internal fun deployTargetName(ctx: Context, card: LibraryCard, version: LibraryVersion): String {
-    val charsDir = File(AssetExtractor.getCoreDir(ctx), "data/default-user/characters")
-    return coreFileNameForVersion(charsDir, cardsDir(ctx), card, version)
-}
-
-/**
- * Writes one version into the core as its own character.
- *
- * The core files a chat under a directory named after the png, and reads that directory as the
- * character's identity. So a deploy that overwrote the folder's single file would not "update a
- * card": it would hand the new version every chat the old one had, with state, variables and
- * greetings that were written for the old body. Each version therefore answers on its own name —
- * the one it already owns if it has been deployed before, a fresh one otherwise — and the other
- * versions keep their files and their chats.
- */
-internal fun deployVersionAt(cardsDir: File, card: LibraryCard, version: LibraryVersion, coreDir: File): Boolean {
-    val charsDir = File(coreDir, "data/default-user/characters")
-    // Reconcile before choosing a name: a version whose copy was removed by hand still carries
-    // the flag, and letting it hold its name would push this deploy onto a "(2)" suffix for no
-    // reason. A version deployed next to this one keeps its file and its flag.
-    card.versions.filter { it.id != version.id && it.meta.optString("coreStatus") == "installed" }
-        .forEach { old ->
-            val oldName = old.coreFileName ?: return@forEach
-            if (File(charsDir, oldName).isFile) return@forEach
-            old.meta.put("coreStatus", "uninstalled")
-            writeCardMeta(File(File(cardsDir, card.id), "versions/${old.id}"), old.meta)
-        }
-    val target = File(charsDir, coreFileNameForVersion(charsDir, cardsDir, card, version))
-    // Written before anything else moves: a failure here leaves the core as it was.
-    if (!writeCardBodyToCore(version, target)) return false
-    version.meta.put("coreFileName", target.name)
-        .put("coreStatus", "installed")
-        .put("deployedAt", System.currentTimeMillis())
-    if (!writeCardMeta(File(File(cardsDir, card.id), "versions/${version.id}"), version.meta)) return false
-    // The folder keeps answering on the first file it deployed, so a rename still finds the chats
-    // that were started before versions had names of their own.
-    if (card.coreFileName.isNullOrBlank()) rememberCoreFileName(cardsDir, card, target.name)
-    return true
-}
-
-/** Writes a version's card body into the core as a png (json transcoded first). */
-internal fun writeCardBodyToCore(version: LibraryVersion, target: File): Boolean {
-    val parent = target.parentFile ?: return false
-    if (!parent.exists() && !parent.mkdirs()) return false
-    val bytes = if (version.format == "json") {
-        val json = cardJsonOf(version.file) ?: return false
-        encodeJsonCardAsPng(json) ?: return false
-    } else {
-        runCatching { version.file.readBytes() }.getOrNull() ?: return false
-    }
-    return writeBytesAtomically(target, bytes)
-}
-
-/**
- * Writes through a temporary file and renames it into place.
- *
- * The core reads this file directly. Writing over it leaves a window where the card is
- * truncated: it still lists, and every chat that uses it fails to open. The rename
- * replaces the entry in one step, so readers see either the old card or the new one.
- */
-internal fun writeBytesAtomically(target: File, bytes: ByteArray): Boolean {
-    val parent = target.parentFile ?: return false
-    val temp = File(parent, target.name + ".stctrl-tmp")
-    val written = runCatching { temp.writeBytes(bytes) }.isSuccess
-    if (!written) {
-        runCatching { temp.delete() }
-        return false
-    }
-    // File.renameTo cannot replace an existing file on every filesystem, and the target
-    // always exists on the second deploy; Files.move with REPLACE_EXISTING is a rename on
-    // POSIX (one step, readers see old or new) and still works elsewhere.
-    val moved = runCatching {
-        java.nio.file.Files.move(
-            temp.toPath(),
-            target.toPath(),
-            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-        )
-    }.isSuccess
-    if (!moved) {
-        runCatching { temp.delete() }
-        return false
-    }
-    return target.isFile
-}
-
-/**
- * Removes one version from a card folder. When that version is deployed, its
- * core copy and cached thumbnail are cleaned as well; the folder and the other
- * versions stay.
- */
-internal fun removeVersion(ctx: Context, card: LibraryCard, version: LibraryVersion, coreDir: File): Boolean {
-    var ok = true
-    // Two rows can claim one core file when an older build left the flag on both. Removing
-    // either one must not take the copy the surviving row is deployed under, or the character
-    // disappears from the core while the library still says it is there.
-    val sharedCore = version.coreFileName?.let { name ->
-        card.versions.any { other ->
-            other.id != version.id && other.coreFileName == name &&
-                other.meta.optString("coreStatus") == "installed"
-        }
-    } == true
-    if (version.imported && !sharedCore) {
-        version.coreFileName?.let { coreName ->
-            val coreFile = File(File(coreDir, "data/default-user/characters"), coreName)
-            if (coreFile.isFile && !coreFile.delete()) ok = false
-        }
-        version.coreFileName?.let { coreName ->
-            val userDir = File(coreDir, "data/default-user")
-            val thumbBase = coreName
-            listOf(thumbBase, thumbBase.removeSuffix(".png") + ".png").distinct().forEach { thumbName ->
-                listOf("avatar", "").forEach { sub ->
-                    val thumb = if (sub.isEmpty()) File(userDir, "thumbnails/$thumbName")
-                    else File(userDir, "thumbnails/$sub/$thumbName")
-                    if (thumb.isFile && !thumb.delete()) ok = false
-                }
-            }
-        }
-    }
-    val dir = versionDir(ctx, card.id, version.id)
-    if (dir.exists() && !dir.deleteRecursively()) ok = false
-    // A pin pointing at the version just removed would keep naming a folder icon
-    // that no longer exists; the reader set it, so the pin goes with it.
-    if (card.coverVersionId == version.id) setCoverVersion(ctx, card.id, null)
-    return ok
-}
-
-/**
- * Takes a version out of the core and leaves it in the library.
- *
- * The core panel lists what the tavern can see, and removing an entry there means "this should
- * not be deployed" — not "throw the card away". Both live in this file, one call apart, so the
- * difference is kept explicit rather than inferred from which page the caller is on: the version
- * directory stays, its flag goes back to uninstalled, and the chats it already owns stay where
- * they are because the name they are filed under is kept.
- */
-internal fun undeployVersion(ctx: Context, card: LibraryCard, version: LibraryVersion, coreDir: File): Boolean {
-    var ok = true
-    version.coreFileName?.let { coreName ->
-        val coreFile = File(File(coreDir, "data/default-user/characters"), coreName)
-        if (coreFile.isFile && !coreFile.delete()) ok = false
-        val userDir = File(coreDir, "data/default-user")
-        listOf(coreName, coreName.removeSuffix(".png") + ".png").distinct().forEach { thumbName ->
-            listOf("avatar", "").forEach { sub ->
-                val thumb = if (sub.isEmpty()) File(userDir, "thumbnails/$thumbName")
-                else File(userDir, "thumbnails/$sub/$thumbName")
-                if (thumb.isFile && !thumb.delete()) ok = false
-            }
-        }
-    }
-    version.meta.put("coreStatus", "uninstalled")
-    if (!writeCardMeta(versionDir(ctx, card.id, version.id), version.meta)) ok = false
-    return ok
-}
-
-/** Renames a version inside its folder; the body and any core copy keep their names. */
-internal fun renameVersion(ctx: Context, cardId: String, versionId: String, newName: String): Boolean =
-    renameVersionAt(cardsDir(ctx), cardId, versionId, newName)
-
-internal fun renameVersionAt(cardsDir: File, cardId: String, versionId: String, newName: String): Boolean {
-    val name = newName.trim()
-    if (name.isEmpty()) return false
-    val vDir = File(File(File(cardsDir, cardId), "versions"), versionId)
-    val meta = runCatching { JSONObject(File(vDir, "meta.json").readText()) }.getOrNull() ?: return false
-    meta.put("name", name)
-    return writeCardMeta(vDir, meta)
-}
-
-/**
- * Writes the free-form version label shown under the version row. An empty
- * string clears it back to a blank subtitle; the version body and core copy
- * are untouched.
- */
-internal fun setVersionLabel(ctx: Context, cardId: String, versionId: String, label: String): Boolean {
-    val vDir = versionDir(ctx, cardId, versionId)
-    val meta = runCatching { JSONObject(File(vDir, "meta.json").readText()) }.getOrNull() ?: return false
-    meta.put("version", label.trim())
-    return writeCardMeta(vDir, meta)
-}
-
-/** The version's card body file, read for exporting. */
-internal fun versionBodyFile(ctx: Context, cardId: String, versionId: String): File? {
-    val vDir = versionDir(ctx, cardId, versionId)
-    if (!vDir.isDirectory) return null
-    val meta = runCatching { JSONObject(File(vDir, "meta.json").readText()) }.getOrNull() ?: return null
-    return File(vDir, cardBodyName(meta.optString("format", "png"))).takeIf { it.isFile }
-}
-
-/**
- * Moves a version to another card folder (file-manager "move"). The version
- * directory travels whole with its meta, so deploy state is preserved; the
- * source folder is removed when it ends up with no versions left.
- */
-internal fun moveVersion(ctx: Context, entryId: String, versionId: String, targetEntryId: String): Boolean =
-    moveVersionAt(cardsDir(ctx), entryId, versionId, targetEntryId)
-
-internal fun moveVersionAt(cardsDir: File, entryId: String, versionId: String, targetEntryId: String): Boolean {
-    if (entryId == targetEntryId) return false
-    val src = File(File(File(cardsDir, entryId), "versions"), versionId)
-    if (!src.isDirectory) return false
-    val dstParent = File(File(cardsDir, targetEntryId), "versions")
-    if (!dstParent.isDirectory && !dstParent.mkdirs()) return false
-    if (File(dstParent, versionId).exists()) return false
-    if (!src.renameTo(File(dstParent, versionId))) return false
-    // The moved version cannot keep serving as the icon of the folder it left.
-    val srcDir = File(cardsDir, entryId)
-    val srcMeta = metaOf(File(srcDir, "meta.json"))
-    if (srcMeta != null && srcMeta.optString("coverVersionId") == versionId) {
-        srcMeta.remove("coverVersionId")
-        writeCardMeta(srcDir, srcMeta)
-    }
-    val srcVersions = src.parentFile
-    val srcEntry = srcVersions?.parentFile
-    val remaining = srcVersions?.listFiles()?.filter { it.isDirectory } ?: emptyList()
-    if (remaining.isEmpty()) {
-        srcVersions?.deleteRecursively()
-        srcEntry?.deleteRecursively()
-    }
-    return true
-}
-
-/**
- * Removes a card folder from the library. When a version is deployed, its core
- * copy and cached thumbnail are cleaned as well. The caller is responsible for
- * the rest of the core state (chats, world book orphans, character-scoped
- * settings) when the card is deployed.
- */
-internal fun removeLibraryCard(ctx: Context, card: LibraryCard, coreDir: File): Boolean {
-    var ok = true
-    card.deployedVersion?.let { deployed ->
-        deployed.coreFileName?.let { coreName ->
-            val coreFile = File(File(coreDir, "data/default-user/characters"), coreName)
-            if (coreFile.isFile && !coreFile.delete()) ok = false
-        }
-        deployed.coreFileName?.let { coreName ->
-            val userDir = File(coreDir, "data/default-user")
-            val thumbBase = coreName
-            listOf(thumbBase, thumbBase.removeSuffix(".png") + ".png").distinct().forEach { thumbName ->
-                listOf("avatar", "").forEach { sub ->
-                    val thumb = if (sub.isEmpty()) File(userDir, "thumbnails/$thumbName")
-                    else File(userDir, "thumbnails/$sub/$thumbName")
-                    if (thumb.isFile && !thumb.delete()) ok = false
-                }
-            }
-        }
-    }
-    val dir = cardDir(ctx, card.id)
-    if (dir.exists() && !dir.deleteRecursively()) ok = false
-    return ok
-}
 
 /**
  * Encodes a card json into a png character card the core lists. The card data

@@ -28,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -37,13 +38,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.tavern.app.console.ConsoleViewModel
+import com.tavern.app.console.components.ConfirmDialog
 import com.tavern.app.console.components.ListGroup
 import com.tavern.app.console.components.ListRow
 import com.tavern.app.console.components.PortEditDialog
 import com.tavern.app.console.components.PageScaffold
 import com.tavern.app.console.components.SectionLabel
 import com.tavern.app.console.components.SoftActionButton
-import com.tavern.app.console.components.TrailingChevron
 import com.tavern.app.console.theme.AppSpacing
 import com.tavern.app.console.theme.AppDimens
 import com.tavern.app.console.theme.LocalAppColors
@@ -52,6 +53,12 @@ import com.tavern.app.node.NodeState
 import androidx.compose.material.icons.outlined.Lock
 import com.tavern.app.console.SettingsState
 import com.tavern.app.ApplicationState
+import com.tavern.app.BuildConfig
+import com.tavern.app.util.AssetExtractor
+import com.tavern.app.util.JsonUtil
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 // The page opens with the state summary and the start/stop control, because
 // that is the only action a user comes here to perform; details follow below.
@@ -67,6 +74,10 @@ fun ServerStatusScreen(
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var showPortDialog by remember { mutableStateOf(false) }
+    // Stopping is reachable in one tap from a full-width button, and it takes a reply being
+    // written and every device on the LAN with it. It stays a tap rather than a hold: the service
+    // comes back by starting it again, so nothing here is unrecoverable.
+    var confirmStop by remember { mutableStateOf(false) }
     val state by viewModel.nodeState.collectAsState()
     val port by viewModel.nodePort.collectAsState()
     val startInFlight by viewModel.startInFlight.collectAsState()
@@ -77,6 +88,18 @@ fun ServerStatusScreen(
     val isStopping = state == NodeState.State.STOPPING && !startInFlight
     val appColors = LocalAppColors.current
 
+    // The installed core is whatever extraction last unpacked, so its package.json is the only
+    // record of the version actually on disk. Read the same way the version page reads it, and
+    // read it here rather than off a constant: a literal went stale on the first core update.
+    var coreVersion by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        coreVersion = withContext(Dispatchers.IO) {
+            runCatching {
+                JsonUtil.readVersion(File(AssetExtractor.getCoreDir(context), "package.json"), "")
+            }.getOrDefault("")
+        }
+    }
+
     PageScaffold(title = "服务器状态", onBack = onBack) {
         Column(
             modifier = Modifier
@@ -86,6 +109,8 @@ fun ServerStatusScreen(
         ) {
             // The summary keeps its surface through a group of one, now that rows
             // carry no container of their own.
+            // The port is read two rows down, under the information group, and repeating it
+            // beside the state made the page say the same number twice before scrolling.
             ListGroup {
                 ListRow(
                     icon = if (isRunning) Icons.Outlined.CheckCircle else Icons.Outlined.Info,
@@ -95,13 +120,12 @@ fun ServerStatusScreen(
                         isStopping -> "停止中"
                         else -> "已停止"
                     },
-                    onClick = {},
-                    trailing = {
-                        Text(
-                            text = if (isRunning) "端口 $port" else "—",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    // A status row leads nowhere: it carries the same semantic colour as
+                    // the dot above it on the home page, not the accent used for entries.
+                    iconTint = when {
+                        isRunning -> appColors.success
+                        isStarting -> appColors.warning
+                        else -> null
                     }
                 )
             }
@@ -118,7 +142,7 @@ fun ServerStatusScreen(
                 // around a full-width button made the page look like it was reporting a fault.
                 isRunning -> SoftActionButton(
                     text = "停止服务",
-                    onClick = onStopNode,
+                    onClick = { confirmStop = true },
                     modifier = actionModifier,
                     icon = Icons.Outlined.StopCircle
                 )
@@ -171,11 +195,17 @@ fun ServerStatusScreen(
                     },
                     actionIcon = Icons.Outlined.ContentCopy
                 )
-                InfoRow(icon = Icons.Outlined.Terminal, label = "Node.js", value = "v24.20.0")
+                // The runtime ships as libnode.so and nothing reads its version at run time, so the
+                // number comes from the build constant that stands for the library in the package.
+                InfoRow(
+                    icon = Icons.Outlined.Terminal,
+                    label = "Node.js",
+                    value = "v" + BuildConfig.NODE_RUNTIME_VERSION
+                )
                 InfoRow(
                     icon = Icons.Outlined.Tag,
                     label = "核心",
-                    value = "1.19.0",
+                    value = coreVersion.ifBlank { "读取中…" },
                     onClick = { onNavigate("update") },
                     navigates = true
                 )
@@ -238,6 +268,20 @@ fun ServerStatusScreen(
                     onSaved = { onRestartNode() }
                 )
             }
+
+            if (confirmStop) {
+                ConfirmDialog(
+                    title = "停止服务",
+                    message = "酒馆页面会断开，正在生成的回复随之中断，局域网内的设备也一并失去访问。" +
+                        "之后可以在这里重新启动服务。",
+                    confirmText = "停止服务",
+                    onConfirm = {
+                        confirmStop = false
+                        onStopNode()
+                    },
+                    onDismiss = { confirmStop = false }
+                )
+            }
         }
     }
 }
@@ -272,7 +316,6 @@ private fun InfoRow(
             // port or copying the address.
             if (navigates) {
                 Spacer(modifier = Modifier.width(AppSpacing.xs))
-                TrailingChevron()
             }
         }
     })

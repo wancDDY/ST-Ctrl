@@ -1,452 +1,316 @@
 package com.tavern.app.console.pages
 
-import android.widget.Toast
-import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Remove
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import com.tavern.app.backup.AutoBackupWorker
-import com.tavern.app.console.ConsoleViewModel
-import com.tavern.app.console.SettingsState
-import com.tavern.app.console.components.ConfirmDialog
-import com.tavern.app.console.components.PageScaffold
-import com.tavern.app.console.components.SoftActionButton
-import com.tavern.app.console.components.appTextFieldColors
-import com.tavern.app.console.components.AppSwitch
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.draw.clip
 import com.tavern.app.console.theme.AppAlpha
-import com.tavern.app.console.theme.AppCardShape
-import com.tavern.app.console.theme.AppDimens
-import com.tavern.app.console.theme.AppSpacing
 import com.tavern.app.console.theme.rowPressable
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Surface
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextAlign
+import com.tavern.app.console.theme.AppCardShape
+import com.tavern.app.backup.AutoBackupWorker
+import com.tavern.app.backup.BackupScope
+import com.tavern.app.console.ConsoleViewModel
+import com.tavern.app.console.components.AppSegmentedControl
+import com.tavern.app.console.components.AppSwitch
+import com.tavern.app.console.components.PageScaffold
+import com.tavern.app.console.theme.AppSpacing
 import com.tavern.app.console.theme.LocalAppColors
-import com.tavern.app.util.AppToast
-import com.tavern.app.util.FormatUtils
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-internal fun autoBackupHint(remindOnly: Boolean, daysUntil: Long?): String = when {
-    daysUntil == null -> if (remindOnly) "首次启动应用时提醒" else "首次启动应用时备份"
-    daysUntil <= 0L -> if (remindOnly) "下次启动应用时提醒" else "下次启动应用时备份"
-    remindOnly -> "约 $daysUntil 天后提醒备份"
-    else -> "约 $daysUntil 天后自动备份"
-}
-
+/**
+ * Auto backup as a page of its own.
+ *
+ * It was a section of the manual backup page, where a schedule that runs on its own read as one
+ * more step of the copy the reader starts by hand. The data tab lists it beside that page, the
+ * way the two were listed before they were merged.
+ */
 @Composable
-fun AutoBackupScreen(
-    viewModel: ConsoleViewModel,
-    onBack: () -> Unit
-) {
-    val ctx = LocalContext.current
-    val focused = LocalFocusManager.current
-    val bg = MaterialTheme.colorScheme.background
-    val onBg = MaterialTheme.colorScheme.onBackground
-    val surface = MaterialTheme.colorScheme.surface
-    val appColors = LocalAppColors.current
-    val accent = appColors.accent
-    val muted = onBg.copy(alpha = AppAlpha.onSurfaceTertiary)
-
-    // Local edit buffers — only applied on "Save" click
-    var enabled by remember { mutableStateOf(viewModel.autoBackupEnabled) }
-    var interval by remember { mutableStateOf(viewModel.autoBackupInterval.toString()) }
-    var maxKeep by remember { mutableStateOf(viewModel.autoBackupMaxKeep.toString()) }
-    var backupLocation by remember { mutableStateOf(SettingsState.backupLocation()) }
-    var scope by remember { mutableStateOf(com.tavern.app.backup.AutoBackupWorker.getScope(ctx)) }
-    var remindOnly by remember { mutableStateOf(AutoBackupWorker.isRemindOnly(ctx)) }
-    // Baseline of the last-saved values — drives the dirty flag.
-    var saved by remember { mutableStateOf(Triple(enabled, interval, maxKeep)) }
-    var savedLocation by remember { mutableStateOf(backupLocation) }
-    var savedScope by remember { mutableStateOf(scope) }
-    var savedRemindOnly by remember { mutableStateOf(remindOnly) }
-    val dirty = saved != Triple(enabled, interval, maxKeep) ||
-        savedLocation != backupLocation || savedScope != scope ||
-        savedRemindOnly != remindOnly
-    var showDiscardDialog by remember { mutableStateOf(false) }
-    val backupManager = viewModel.backupManager
-    var nextBackupHint by remember { mutableStateOf("") }
-    var publicGranted by remember { mutableStateOf(backupManager.hasPublicTreePermission()) }
-
-    BackHandler {
-        if (dirty) showDiscardDialog = true else onBack()
-    }
-
-    fun persistSettings() {
-        val iv = interval.toIntOrNull() ?: 3
-        val max = maxKeep.toIntOrNull() ?: 3
-        viewModel.setAutoBackup(enabled)
-        viewModel.setAutoBackupInterval(iv)
-        viewModel.setAutoBackupMaxKeep(max)
-        SettingsState.setBackupLocation(ctx, backupLocation)
-        AutoBackupWorker.setScope(ctx, scope)
-        AutoBackupWorker.setRemindOnly(ctx, remindOnly)
-        saved = Triple(enabled, interval, maxKeep)
-        savedLocation = backupLocation
-        savedScope = scope
-        savedRemindOnly = remindOnly
-        val lastMs = ctx.getSharedPreferences("tavern_console_prefs", android.content.Context.MODE_PRIVATE)
-            .getLong("auto_backup_last_ms", 0L)
-        nextBackupHint = if (lastMs > 0) {
-            val lastDay = lastMs / 86_400_000L
-            val nextDay = lastDay + iv
-            val today = System.currentTimeMillis() / 86_400_000L
-            autoBackupHint(remindOnly, nextDay - today)
-        } else {
-            autoBackupHint(remindOnly, null)
-        }
-        focused.clearFocus()
-        AppToast.show(ctx, "已保存", Toast.LENGTH_SHORT)
-    }
-
-    val publicFolderPicker = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
-    ) { uri ->
-        if (uri != null) {
-            try {
-                backupManager.persistTreePermission(uri)
-                viewModel.invalidateBackupCache()
-                backupLocation = "public"
-                publicGranted = backupManager.hasPublicTreePermission()
-                persistSettings()
-            } catch (e: Exception) {
-                AppToast.show(ctx, "无法保存目录授权：${e.message}", Toast.LENGTH_LONG)
-            }
-        }
-    }
-
-    // Live next-backup estimate (re-reads prefs)
-    LaunchedEffect(Unit) {
-        fun refreshHint() {
-            if (!enabled) { nextBackupHint = ""; return }
-            val iv = interval.toIntOrNull() ?: 3
-            val lastMs = ctx.getSharedPreferences("tavern_console_prefs", android.content.Context.MODE_PRIVATE)
-                .getLong("auto_backup_last_ms", 0L)
-            if (lastMs > 0) {
-                val lastDay = lastMs / 86_400_000L
-                val nextDay = lastDay + iv
-                val today = System.currentTimeMillis() / 86_400_000L
-                nextBackupHint = autoBackupHint(remindOnly, nextDay - today)
-            } else {
-                nextBackupHint = autoBackupHint(remindOnly, null)
-            }
-        }
-        refreshHint()
-        // Refresh on screen resume via snapshot
-        snapshotFlow { Triple(enabled, interval, remindOnly) }.collect { refreshHint() }
-    }
-
-    // Backup stats
-    var backupCount by remember { mutableIntStateOf(0) }
-    var backupSize by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { backupCount = viewModel.listBackupsCached().size }
-        viewModel.refreshStorageInfo()
-    }
-    val storageInfo by viewModel.storageInfo.collectAsState()
-    LaunchedEffect(storageInfo) { backupSize = storageInfo?.backupSize ?: 0L }
-
-    PageScaffold(
-        title = "自动备份",
-        onBack = { if (dirty) showDiscardDialog = true else onBack() },
-        modifier = Modifier.background(bg)
-    ) {
+fun AutoBackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
+    val context = LocalContext.current
+    var remindOnly by remember { mutableStateOf(AutoBackupWorker.isRemindOnly(context)) }
+    var scope by remember { mutableStateOf(AutoBackupWorker.getScope(context)) }
+    val lastBackupMs = remember { AutoBackupWorker.lastBackupMs(context) }
+    PageScaffold(title = "自动备份", onBack = onBack) {
         Column(
-            // No page-wide gutter: a list row has to reach both screen edges for its press
-            // fill and for its divider-free rhythm to match the other tabs. Every block that
-            // is not a row applies the gutter itself.
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
                 .verticalScroll(rememberScrollState())
         ) {
             Text(
-                text = if (remindOnly) {
-                    "每次打开应用时检查，距上次备份满设定天数后提醒"
+                text = "控制台页在前台时定期检查，距上次备份达到间隔就生成一份。" +
+                    "备份文件存放在与手动备份相同的位置。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = AppSpacing.lg),
+            )
+            Spacer(modifier = Modifier.height(AppSpacing.md))
+            AutoBackupCard(
+                modifier = Modifier.padding(horizontal = AppSpacing.page),
+                viewModel = viewModel,
+                remindOnly = remindOnly,
+                onRemindOnly = { on ->
+                    remindOnly = on
+                    AutoBackupWorker.setRemindOnly(context, on)
+                },
+                scope = scope,
+                onScope = { next ->
+                    scope = next
+                    AutoBackupWorker.setScope(context, next)
+                },
+            )
+            Text(
+                text = if (lastBackupMs > 0L) {
+                    "上次备份：" + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+                        .format(Date(lastBackupMs))
                 } else {
-                    "每次打开应用时检查，距上次备份满设定天数后自动执行"
+                    "上次备份：无记录"
                 },
                 style = MaterialTheme.typography.bodySmall,
-                color = muted,
-                modifier = Modifier.padding(horizontal = AppSpacing.page)
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = AppSpacing.lg, vertical = AppSpacing.sm),
             )
-            Spacer(modifier = Modifier.height(AppSpacing.lg))
+        }
+    }
+}
 
-            // Status row
-            Surface(shape = AppCardShape, color = surface,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.page)) {
-                Row(
-                    modifier = Modifier.padding(24.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(
-                            if (enabled) "自动备份已开启" else "自动备份已关闭",
-                            style = MaterialTheme.typography.titleMedium, color = onBg
-                        )
-                        Text(
-                            if (enabled && nextBackupHint.isNotBlank()) nextBackupHint
-                            else "$backupCount 份备份，${FormatUtils.fileSize(backupSize)}",
-                            style = MaterialTheme.typography.bodySmall, color = muted,
-                            modifier = Modifier.padding(top = 4.dp)
-                        )
-                    }
-                    AppSwitch(
-                        checked = enabled,
-                        onCheckedChange = { enabled = it },
-                    )
-                }
-            }
+/**
+ * The schedule, edited where it is read.
+ *
+ * Four settings, each with its label above and its control below, all starting on the same left
+ * edge. The segmented control brings that edge with it, so the card carries no horizontal padding
+ * of its own — every block inside adds the same one and the rows line up.
+ */
+@Composable
+private fun AutoBackupCard(
+    modifier: Modifier = Modifier,
+    viewModel: ConsoleViewModel,
+    remindOnly: Boolean,
+    onRemindOnly: (Boolean) -> Unit,
+    scope: BackupScope,
+    onScope: (BackupScope) -> Unit,
+) {
+    val enabled = viewModel.autoBackupEnabled
+    val interval = viewModel.autoBackupInterval
+    val keep = viewModel.autoBackupMaxKeep
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
 
-            if (!enabled) {
-                Spacer(modifier = Modifier.height(AppSpacing.xl))
-                Surface(shape = AppCardShape, color = surface.copy(alpha = AppAlpha.onSurfaceSecondary),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.page)) {
+    Surface(
+        shape = AppCardShape,
+        color = MaterialTheme.colorScheme.surface,
+        // A floor for the closed state: one line of text in an otherwise empty card read as a
+        // stray row rather than as a setting that is switched off.
+        modifier = modifier.fillMaxWidth().heightIn(min = 104.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = AppSpacing.md),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.lg),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "开启后会按设定间隔创建备份或发送提醒。",
-                        style = MaterialTheme.typography.bodySmall, color = muted,
-                        modifier = Modifier.padding(24.dp)
+                        text = "自动备份",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = if (enabled) "到期生成一份，保留最近 $keep 份" else "关闭时不会自动生成",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = muted,
                     )
                 }
+                AppSwitch(
+                    checked = enabled,
+                    onCheckedChange = { viewModel.setAutoBackup(it) },
+                )
             }
 
             if (enabled) {
-                Spacer(modifier = Modifier.height(32.dp))
-
-                AutoSettingHeader(
-                    Icons.Outlined.Schedule,
-                    "备份间隔",
-                    if (remindOnly) {
-                        "每次打开应用时检查，超过间隔后提醒"
-                    } else {
-                        "每次打开应用时检查，超过间隔后自动执行"
+                Spacer(modifier = Modifier.height(AppSpacing.lg))
+                CardGroupLabel("间隔")
+                Spacer(modifier = Modifier.height(AppSpacing.sm))
+                // Four options, the last one letting the reader pick the number of days: a
+                // schedule that only offers a day, three days or a week is a schedule someone
+                // will outgrow, and the field for it already exists below.
+                AppSegmentedControl(
+                    options = listOf("每天", "3 天", "每周", "自定义"),
+                    selectedIndex = when (interval) {
+                        1 -> 0
+                        3 -> 1
+                        7 -> 2
+                        else -> 3
                     },
-                    accent
+                    onSelect = { index ->
+                        viewModel.setAutoBackupInterval(
+                            when (index) {
+                                0 -> 1
+                                1 -> 3
+                                2 -> 7
+                                else -> 14
+                            }
+                        )
+                    },
                 )
-                Spacer(modifier = Modifier.height(12.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(horizontal = AppSpacing.page)
-                ) {
-                    listOf(1 to "每天", 2 to "2 天", 3 to "3 天", 7 to "每周").forEach { (d, label) ->
-                        // Two washes of the same accent, 0.08 against 0.12: from arm's length the
-                        // chosen interval was indistinguishable from the other three, so a reader
-                        // had to tap around to find out what was set. The selection is solid now.
-                        val selected = interval == d.toString()
-                        Surface(
-                            onClick = { interval = d.toString() },
-                            shape = AppCardShape,
-                            color = if (selected) accent else accent.copy(alpha = AppAlpha.hairline),
-                            modifier = Modifier.clip(AppCardShape)
-                        ) {
-                            Text(label, style = MaterialTheme.typography.bodySmall,
-                                color = if (selected) LocalAppColors.current.onAction else accent,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
-                        }
-                    }
-                }
-                // Custom input
-                Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = interval,
-                    onValueChange = { interval = it.filter { c -> c.isDigit() }.take(3) },
-                    label = { Text("自定义天数") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.page),
-                    colors = appTextFieldColors()
-                )
-
-                Spacer(modifier = Modifier.height(32.dp))
-
-                AutoSettingHeader(
-                    Icons.Outlined.Notifications,
-                    "备份方式",
-                    "备份进行时核心服务保持运行；只提醒时不会自动执行",
-                    accent
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                Surface(shape = AppCardShape, color = surface,
-                    modifier = Modifier.fillMaxWidth()) {
+                if (interval != 1 && interval != 3 && interval != 7) {
+                    Spacer(modifier = Modifier.height(AppSpacing.sm))
                     Row(
-                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.lg),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("只提醒，不自动备份", style = MaterialTheme.typography.bodyLarge, color = onBg)
-                            Text(
-                                "到期时在首页任务条提示，点按进入备份页；不会自行暂停核心。",
-                                style = MaterialTheme.typography.bodySmall, color = muted,
-                                modifier = Modifier.padding(top = 4.dp)
-                            )
-                        }
-                        AppSwitch(
-                            checked = remindOnly,
-                            onCheckedChange = { remindOnly = it },
+                        StepperButton(
+                            icon = Icons.Outlined.Remove,
+                            label = "减少",
+                            enabled = interval > 1,
+                            onClick = { viewModel.setAutoBackupInterval((interval - 1).coerceAtLeast(1)) },
                         )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(32.dp))
-
-                AutoSettingHeader(Icons.Outlined.History, "保留份数", "超过后自动删除最旧的自动备份", accent)
-                Spacer(modifier = Modifier.height(12.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(horizontal = AppSpacing.page)
-                ) {
-                    listOf(2 to "2份", 3 to "3份", 5 to "5份", 10 to "10份").forEach { (n, label) ->
-                        val selected = maxKeep == n.toString()
-                        Surface(
-                            onClick = { maxKeep = n.toString() },
-                            shape = AppCardShape,
-                            color = if (selected) accent else accent.copy(alpha = AppAlpha.hairline),
-                            modifier = Modifier.clip(AppCardShape)
-                        ) {
-                            Text(label, style = MaterialTheme.typography.bodySmall,
-                                color = if (selected) LocalAppColors.current.onAction else accent,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = maxKeep,
-                    onValueChange = { maxKeep = it.filter { c -> c.isDigit() }.take(3) },
-                    label = { Text("自定义数量") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.page),
-                    colors = appTextFieldColors()
-                )
-
-                Spacer(modifier = Modifier.height(32.dp))
-                AutoSettingHeader(Icons.Outlined.FolderOpen, "备份位置", "备份压缩包保存到哪个目录", accent)
-                Spacer(modifier = Modifier.height(12.dp))
-                Row(
-                    Modifier.fillMaxWidth()
-                        .rowPressable(onClick = { backupLocation = "public" })
-                        .heightIn(min = AppDimens.rowDouble)
-                        .padding(horizontal = AppSpacing.page),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RadioButton(selected = backupLocation == "public", onClick = null)
-                    Column(modifier = Modifier.weight(1f).padding(start = 12.dp, end = 12.dp)) {
-                        Text("公共目录", style = MaterialTheme.typography.bodyLarge, color = onBg)
-                        Spacer(Modifier.height(4.dp))
                         Text(
-                            "用户选择的文件夹，可选择已有目录或新建目录",
-                            style = MaterialTheme.typography.labelSmall, color = muted
+                            text = "每 $interval 天",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.width(96.dp),
                         )
-                    }
-                    // The state sits on the row it describes; a line under the list
-                    // read as if it applied to the whole group.
-                    if (publicGranted || backupLocation == "public") {
-                        Text(
-                            if (publicGranted) "已授权" else "未授权",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (publicGranted) appColors.success else muted
-                        )
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    Modifier.fillMaxWidth()
-                        .rowPressable(onClick = { backupLocation = "private" })
-                        .heightIn(min = AppDimens.rowDouble)
-                        .padding(horizontal = AppSpacing.page),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RadioButton(selected = backupLocation == "private", onClick = null)
-                    Column(modifier = Modifier.weight(1f).padding(start = 12.dp, end = 12.dp)) {
-                        Text("应用私有目录", style = MaterialTheme.typography.bodyLarge, color = onBg)
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "仅本应用可访问，卸载应用会一并删除",
-                            style = MaterialTheme.typography.labelSmall, color = muted
+                        StepperButton(
+                            icon = Icons.Outlined.Add,
+                            label = "增加",
+                            enabled = interval < 90,
+                            onClick = { viewModel.setAutoBackupInterval((interval + 1).coerceAtMost(90)) },
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(24.dp))
-                AutoSettingHeader(Icons.Outlined.Folder, "备份内容", "每一项都可以单独关闭", accent)
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(AppSpacing.lg))
+                CardGroupLabel("保留份数")
+                Spacer(modifier = Modifier.height(AppSpacing.sm))
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.lg),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StepperButton(
+                        icon = Icons.Outlined.Remove,
+                        label = "减少",
+                        enabled = keep > 1,
+                        onClick = { viewModel.setAutoBackupMaxKeep((keep - 1).coerceAtLeast(1)) },
+                    )
+                    Text(
+                        text = "$keep 份",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.width(72.dp),
+                    )
+                    StepperButton(
+                        icon = Icons.Outlined.Add,
+                        label = "增加",
+                        enabled = keep < 30,
+                        onClick = { viewModel.setAutoBackupMaxKeep((keep + 1).coerceAtMost(30)) },
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(AppSpacing.lg))
+                CardGroupLabel("内容")
+                Spacer(modifier = Modifier.height(AppSpacing.sm))
+                // The rows carry the gutter themselves; adding padding here would indent them off
+                // the labels above.
                 BackupScopeSection(
                     scope = scope,
-                    onBg = onBg,
+                    onBg = MaterialTheme.colorScheme.onSurface,
                     muted = muted,
-                    onChange = { scope = it }
+                    onChange = onScope,
                 )
-            }
 
-            Spacer(modifier = Modifier.height(32.dp))
-
-            // Save button — disabled until something changed, visible even when off.
-            SoftActionButton(
-                text = "保存设置",
-                onClick = {
-                    if (backupLocation == "public" && !backupManager.hasPublicTreePermission()) {
-                        publicFolderPicker.launch(null)
-                    } else {
-                        persistSettings()
+                Spacer(modifier = Modifier.height(AppSpacing.lg))
+                // Two segmented rows stacked read as one control drawn twice. The mode is a
+                // single on/off, so it is a switch, and the only segmented row on the card is the
+                // one that actually picks between three things.
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.lg),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "只提醒，不自动备份",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "到期时在首页提示，备份仍要手动开始",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = muted,
+                        )
                     }
-                },
-                enabled = dirty,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.page)
-            )
-
-            Spacer(modifier = Modifier.height(AppSpacing.xxl))
+                    AppSwitch(checked = remindOnly, onCheckedChange = onRemindOnly)
+                }
+            }
         }
-    }
-
-    if (showDiscardDialog) {
-        ConfirmDialog(
-            title = "放弃更改？",
-            message = "有未保存的更改，返回将丢失这些修改。",
-            confirmText = "放弃并返回",
-            dismissText = "继续编辑",
-            onConfirm = {
-                showDiscardDialog = false
-                onBack()
-            },
-            onDismiss = { showDiscardDialog = false }
-        )
     }
 }
 
 @Composable
-private fun AutoSettingHeader(
+private fun CardGroupLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = AppSpacing.lg),
+    )
+}
+
+@Composable
+private fun StepperButton(
     icon: ImageVector,
-    title: String,
-    summary: String,
-    accent: Color
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
 ) {
-    val muted = MaterialTheme.colorScheme.onSurface.copy(alpha = AppAlpha.onSurfaceTertiary)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.padding(horizontal = AppSpacing.page)
+    val tint = if (enabled) {
+        LocalAppColors.current.action
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = AppAlpha.onSurfaceTertiary)
+    }
+    Surface(
+        shape = AppCardShape,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier
+            .size(40.dp)
+            .clip(AppCardShape)
+            .then(if (enabled) Modifier.rowPressable(onClick = onClick) else Modifier),
     ) {
-        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
-        Spacer(modifier = Modifier.width(8.dp))
-        Column {
-            // Every group heading in the console is semibold in the body colour; the
-            // accent is spent on state and on actions.
-            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
-            Spacer(Modifier.height(4.dp))
-            Text(summary, style = MaterialTheme.typography.labelSmall, color = muted)
+        Box(contentAlignment = Alignment.Center) {
+            Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp))
         }
     }
 }

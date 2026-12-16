@@ -1,5 +1,8 @@
 package com.tavern.app.console.pages
 
+import androidx.compose.animation.core.tween
+import com.tavern.app.console.theme.LocalFluentMotion
+import com.tavern.app.console.theme.offsetSpring
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -37,6 +40,7 @@ import com.tavern.app.backup.BackupEntry
 import com.tavern.app.backup.BackupMetadata
 import com.tavern.app.console.ConsoleViewModel
 import com.tavern.app.console.SettingsState
+import com.tavern.app.console.components.AppAlertDialog
 import com.tavern.app.console.components.ConfirmDialog
 import com.tavern.app.console.components.DialogConfirmButton
 import com.tavern.app.console.components.DialogDismissButton
@@ -44,7 +48,6 @@ import com.tavern.app.console.components.ListRow
 import com.tavern.app.console.components.LoadingState
 import com.tavern.app.console.components.PageTopBar
 import com.tavern.app.console.components.SoftActionButton
-import com.tavern.app.console.components.TrailingChevron
 import com.tavern.app.console.components.appTextFieldColors
 import com.tavern.app.console.theme.AppAlpha
 import com.tavern.app.console.theme.AppDimens
@@ -59,6 +62,7 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.ui.draw.clip
 
 @Composable
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -66,8 +70,15 @@ fun RestoreScreen(
     viewModel: ConsoleViewModel,
     onBack: () -> Unit,
     onRestoreComplete: () -> Unit,
-    onOpenInFileManager: (String) -> Unit
+    onOpenInFileManager: (String) -> Unit,
+    /**
+     * False while this destination is no longer the current one, which happens before its exit
+     * animation ends. The rows stop answering so a tap aimed at the next page cannot open this
+     * page's detail sheet on the way out.
+     */
+    interactive: Boolean = true,
 ) {
+    val motion = LocalFluentMotion.current
     var backups by remember { mutableStateOf<List<Pair<BackupEntry, BackupMetadata>>?>(null) }
     var selected by remember { mutableStateOf<Pair<BackupEntry, BackupMetadata>?>(null) }
     var selectedBackup by remember { mutableStateOf<Pair<BackupEntry, BackupMetadata>?>(null) }
@@ -110,7 +121,7 @@ fun RestoreScreen(
             if (action == "termux") {
                 if (viewModel.backupManager.writeTermuxScript()) {
                     termuxScript = viewModel.backupManager.termuxScriptCommand()
-                    AppToast.show(ctx, "脚本已写入，请点按左侧复制按钮", Toast.LENGTH_LONG)
+                    AppToast.show(ctx, "脚本已写入，用左侧的复制按钮", Toast.LENGTH_LONG)
                 } else {
                     AppToast.show(ctx, "脚本写入失败", Toast.LENGTH_LONG)
                 }
@@ -206,7 +217,7 @@ fun RestoreScreen(
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(modifier = Modifier.fillMaxSize()) {
             PageTopBar(
-                title = "还原备份",
+                title = "备份管理",
                 onBack = onBack,
                 actions = {
                     IconButton(onClick = { filePicker.launch(arrayOf("application/zip", "*/*")) }) {
@@ -234,12 +245,22 @@ fun RestoreScreen(
                     }
                 }
             )
-            Column(modifier = Modifier.fillMaxSize().padding(horizontal = AppSpacing.page)) {
-            Text("选择备份文件恢复用户数据", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // Rows reach both edges, so the list itself carries no gutter; the blocks that are
+            // read rather than pressed add one of their own.
+            Column(modifier = Modifier.fillMaxSize()) {
+            Text(
+                "选择备份文件恢复用户数据",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = AppSpacing.page),
+            )
 
             Spacer(modifier = Modifier.height(AppSpacing.lg))
 
-            if (result != null) {
+            val busy = result != null || progress != null
+            if (busy) {
+                Column(modifier = Modifier.fillMaxSize().padding(horizontal = AppSpacing.page)) {
+                if (result != null) {
                 result!!.fold(
                     onSuccess = {
                         com.tavern.app.console.components.RoundedProgressBar(progress = 1f, modifier = Modifier.fillMaxWidth(), color = LocalAppColors.current.success)
@@ -310,7 +331,10 @@ fun RestoreScreen(
                     }
                 }
                 Spacer(modifier = Modifier.height(12.dp))
-            } else if (backups == null) {
+                }
+                }
+            }
+            if (backups == null) {
                 LoadingState(text = "正在读取备份…")
             } else if (backups!!.isEmpty()) {
                 Text(
@@ -322,14 +346,21 @@ fun RestoreScreen(
                         "暂无备份文件"
                     },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelLarge
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(horizontal = AppSpacing.page),
                 )
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(vertical = AppSpacing.md)
                 ) {
-                    items(backups!!) { (entry, meta) ->
+                    // Keyed by where the backup lives, not by its index. animateItem pairs the
+                    // incoming rows by index without a key, so deleting one from the middle made
+                    // the row sliding up into its place show its neighbour's name for a frame.
+                    items(
+                        items = backups!!,
+                        key = { (entry, _) -> entry.key.ifEmpty { entry.name } },
+                    ) { (entry, meta) ->
                         ListRow(
                             icon = Icons.Outlined.Archive,
                             title = entry.name.removeSuffix(".zip").replace("TavernBackup_", ""),
@@ -339,8 +370,18 @@ fun RestoreScreen(
                                 if (meta.source == "termux") append("，Termux 迁移")
                                 if (viewModel.backupManager.isPrivateBackup(entry)) append("，私有")
                             },
-                            onClick = { selectedBackup = entry to meta },
-                            modifier = Modifier.animateItem(),
+                            // Null while the page is leaving: a row that still answers opens its
+                            // sheet for a frame over the page arriving underneath.
+                            onClick = if (interactive) {
+                                { selectedBackup = entry to meta }
+                            } else {
+                                null
+                            },
+                            modifier = Modifier.animateItem(
+                                placementSpec = motion.offsetSpring(motion.expand),
+                                fadeInSpec = tween(motion.quickMs, easing = motion.easingOut),
+                                fadeOutSpec = tween(motion.quickMs, easing = motion.easingOut),
+                            ),
                             trailing = {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     IconButton(
@@ -354,7 +395,6 @@ fun RestoreScreen(
                                             modifier = Modifier.size(AppDimens.iconMd)
                                         )
                                     }
-                                    TrailingChevron()
                                 }
                             }
                         )
@@ -366,7 +406,7 @@ fun RestoreScreen(
     }
 
     if (showRenameDialog && renameTargetEntry != null) {
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { showRenameDialog = false },
             title = { Text("重命名备份") },
             text = {
@@ -409,17 +449,21 @@ fun RestoreScreen(
         val contents = cachedContents[cacheKey]
         val fileCount = cachedFileCounts[cacheKey] ?: viewModel.backupManager.cachedFileCount(entry)
         LaunchedEffect(entry) {
-            // A count already on disk means the archive has not changed since the last visit; the
-            // dialog shows the same number, so opening the zip again would only cost time.
-            val known = viewModel.backupManager.cachedFileCount(entry) != null
-            if (cacheKey !in cachedContents && !known) {
-                val result = viewModel.backupManager.getBackupContents(entry)
-                cachedContents[cacheKey] = result
-                cachedFileCounts[cacheKey] = result.size
-                viewModel.backupManager.rememberFileCount(entry, result.size)
+            if (cacheKey in cachedContents) return@LaunchedEffect
+            // What is cached is the entry list itself, not just its length: a count alone cannot
+            // fill the list, and its size and modification time decide whether it still describes
+            // this file.
+            val cached = viewModel.backupManager.cachedContents(entry)
+            if (cached != null) {
+                cachedContents[cacheKey] = cached
+                cachedFileCounts[cacheKey] = cached.size
+                return@LaunchedEffect
             }
+            val result = viewModel.backupManager.getBackupContents(entry)
+            cachedContents[cacheKey] = result
+            cachedFileCounts[cacheKey] = result.size
         }
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { selectedBackup = null },
             title = {
                 Text(entry.name.removeSuffix(".zip"))
@@ -505,7 +549,11 @@ fun RestoreScreen(
                         LazyColumn(modifier = Modifier.heightIn(max = 300.dp)) {
                             items(contents) { contentEntry ->
                                 Text(contentEntry, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(vertical = 4.dp).clickable {
+                                    // Clipped to the row's own rounded shape: this list sits inside a panel that is
+                                    // itself rounded, and an unclipped ripple drew a square band across its corner.
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(AppRadius.sm))
+                                        .clickable {
                                         if (viewModel.backupManager.isPrivateBackup(entry)) {
                                             // Private backup — open inside the app's file manager
                                             entry.file?.parentFile?.absolutePath?.let(onOpenInFileManager)
@@ -566,6 +614,7 @@ fun RestoreScreen(
             title = "还原备份",
             message = "将用「${safeSelected.first.name}」覆盖当前所有用户数据，还原后服务会自动重启。此操作不可撤销，确定继续？",
             confirmText = "还原",
+            destructive = true,
             onConfirm = { showConfirm = false; viewModel.startRestore(safeSelected.first) },
             onDismiss = {
                 showConfirm = false
@@ -576,7 +625,7 @@ fun RestoreScreen(
     }
 
     if (showPublicFolderPermissionDialog) {
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { showPublicFolderPermissionDialog = false },
             title = { Text("连接公共备份文件夹") },
             text = {
@@ -605,7 +654,7 @@ fun RestoreScreen(
 
     // Termux data migration
     if (showTermuxDialog) {
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { showTermuxDialog = false },
             title = { Text("Termux 数据迁移") },
             text = {
@@ -630,7 +679,7 @@ fun RestoreScreen(
                     Spacer(modifier = Modifier.height(12.dp))
                     MigrationStep(
                         number = "3.",
-                        text = "回到本页后列表会自动刷新。若没有出现新 ZIP，请确认 Termux 命令已执行成功；仍未出现时，可点按「选择文件」手动选择生成的 ZIP。"
+                        text = "回到本页后列表会自动刷新。若没有出现新 ZIP，请确认 Termux 命令已执行成功；仍未出现时，可用「选择文件」手动选择生成的 ZIP。"
                     )
                     MigrationStep(
                         number = "4.",
@@ -651,7 +700,7 @@ fun RestoreScreen(
                             publicFolderPicker.launch(null)
                         } else if (viewModel.backupManager.writeTermuxScript()) {
                             termuxScript = viewModel.backupManager.termuxScriptCommand()
-                            AppToast.show(ctx, "脚本已写入，请点按左侧复制按钮", Toast.LENGTH_LONG)
+                            AppToast.show(ctx, "脚本已写入，用左侧的复制按钮", Toast.LENGTH_LONG)
                             viewModel.invalidateBackupCache()
                         } else {
                             AppToast.show(ctx, "写入失败，请重新选择文件夹", Toast.LENGTH_LONG)
@@ -674,6 +723,9 @@ fun RestoreScreen(
             title = "删除备份",
             message = "确定删除此备份吗？",
             confirmText = "删除",
+            // Deleting a backup removes the file and cannot be undone. The restore dialog above is
+            // destructive for the same reason: the confirm button lands where the tapping finger is.
+            destructive = true,
             onConfirm = {
                 val entry = deleteTarget!!
                 deleteTarget = null

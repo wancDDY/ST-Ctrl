@@ -8,6 +8,22 @@ import android.util.Base64
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.widget.Toast
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+
+/**
+ * The file name the memory service stores a chat's state under.
+ *
+ * A byte is signed here, and `%02x` on a negative one prints sixteen characters, so the mask is
+ * what keeps the key at the service's own length. Any other difference in the digest and the
+ * lookup answers "never consolidated" for a chat that has an archive.
+ */
+internal fun archiveStateKey(owner: String, fileName: String): String =
+    MessageDigest.getInstance("SHA-1")
+        .digest((owner + "/" + fileName).toByteArray(Charsets.UTF_8))
+        .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        .take(16)
 
 class WebViewBridge(private val context: Context) {
 
@@ -22,6 +38,74 @@ class WebViewBridge(private val context: Context) {
 
     @JavascriptInterface
     fun getAppVersion(): String = com.tavern.app.BuildConfig.VERSION_NAME
+
+    /**
+     * Reported by the page when a reply starts and when it ends.
+     *
+     * The unattended memory pass reads this: it must not queue a consolidation call in front of
+     * the reply the reader is waiting on, and outside a generation there is nothing to queue
+     * behind.
+     */
+    @JavascriptInterface
+    fun setGenerating(value: Boolean) {
+        if (value) {
+            com.tavern.app.service.GenerationNotice.cancelScheduled()
+        }
+        com.tavern.app.console.GenerationState.set(value)
+    }
+
+    /**
+     * Reported once per reply, when the page knows how it ended.
+     *
+     * [reason] is "stopped" when the reader pressed stop, "interrupted" when the page saw the
+     * generation end without the message being finished, and "ended" otherwise. [produced] is
+     * whether the chat grew while the reply was being written, which is as far as the page can see:
+     * a refused request, an exhausted quota and a dropped connection all end without a message and
+     * are indistinguishable from each other. [floor] is the chat length at that moment, which is
+     * what a notification needs to say which reply it means.
+     */
+    @JavascriptInterface
+    fun generationFinished(reason: String, produced: Boolean, floor: Int) {
+        com.tavern.app.console.GenerationState.set(false)
+        com.tavern.app.service.GenerationNotice.finishedNow(context, reason, produced, floor)
+        com.tavern.app.MainActivity.onReplyFinished()
+    }
+
+    /**
+     * The page's end event, held for a beat on the main thread so a continuation can cancel it.
+     * The pause cannot use a page timer: a WebView that is no longer on screen throttles them,
+     * and the notice would arrive only after the reader came back.
+     */
+    @JavascriptInterface
+    fun generationEndPending(reason: String, produced: Boolean, floor: Int) {
+        com.tavern.app.service.GenerationNotice.scheduleEnd(context, reason, produced, floor)
+    }
+
+    @JavascriptInterface
+    fun cancelGenerationEnd() {
+        com.tavern.app.service.GenerationNotice.cancelScheduled()
+    }
+
+    /**
+     * Leaves the tavern for the console, from a button inside the page.
+     *
+     * The back key inside a chat asks whether to close the chat, so a reader who wants the console
+     * had no way out that did not first close what they were reading. Same entry the notification
+     * uses, so both land on the console with the service still running.
+     */
+    @JavascriptInterface
+    fun openConsole() {
+        Handler(Looper.getMainLooper()).post {
+            try {
+                context.startActivity(android.content.Intent(context, com.tavern.app.MainActivity::class.java).apply {
+                    action = com.tavern.app.service.TavernForegroundService.ACTION_ENTER_CONSOLE
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                })
+            } catch (e: Exception) {
+                AppToast.show(context, "打不开控制台", Toast.LENGTH_SHORT)
+            }
+        }
+    }
 
     @JavascriptInterface
     fun shareText(text: String) {
@@ -46,6 +130,52 @@ class WebViewBridge(private val context: Context) {
             onFullscreenChanged?.invoke(enabled)
         }
         return if (enabled) "1" else "0"
+    }
+
+    /** Numbers the page needs to apply a setting. Zero means "not set". */
+    @JavascriptInterface
+    fun tavernNumber(name: String): Int = when (name) {
+        "chat_memory_keep" -> com.tavern.app.console.SettingsState.chatMemoryKeepFloors()
+        "chat_memory_block" -> com.tavern.app.console.SettingsState.chatMemoryBlockFloors()
+        else -> 0
+    }
+
+    /**
+     * The floor the archive has reached in this chat, or -1 when it has never been consolidated
+     * or cannot be attributed.
+     *
+     * The page hides floors in blocks, and a block must not be hidden before the pass has written
+     * a row for it: hidden floors leave the request, so a block with no row is text the model
+     * never sees and the reader can no longer send. The archive key is what the memory service
+     * files a chat under, so the lookup is the same one, computed here instead of asked for.
+     *
+     * -1 also covers a key two chats share: a group named after a character, holding a chat of the
+     * same name, files under that character's key, so the state file holds whichever chat wrote
+     * last and says nothing about which one that was. Hiding floors on its word would hide them in
+     * the wrong conversation.
+     */
+    @JavascriptInterface
+    fun tavernArchiveTo(character: String, fileName: String): Int {
+        val owner = character.trim()
+        val name = fileName.trim()
+        // A name from the page is still a name from the page: a slash would reach a directory
+        // this lookup has no business reading.
+        if (owner.isEmpty() || name.isEmpty()) return -1
+        if (owner.contains('/') || owner.contains('\\') || owner.contains("..")) return -1
+        if (name.contains('/') || name.contains('\\') || name.contains("..")) return -1
+        return try {
+            val coreDir = com.tavern.app.util.AssetExtractor.getCoreDir(context)
+            val userDir = File(coreDir, "data/default-user")
+            val sharedKey = File(userDir, "chats/$owner/$name").isFile &&
+                File(userDir, "group chats/$name").isFile
+            if (sharedKey) return -1
+            val key = archiveStateKey(owner, name)
+            val file = File(coreDir, "data/stctrl-chat-memory/state/$key.state.json")
+            if (!file.isFile) return -1
+            JSONObject(file.readText()).optInt("lastIndex", -1)
+        } catch (e: Exception) {
+            -1
+        }
     }
 
     @JavascriptInterface
@@ -74,6 +204,7 @@ class WebViewBridge(private val context: Context) {
         val enabled = when (name) {
               "chat_virtual" -> com.tavern.app.console.SettingsState.tavernChatVirtualEnabled()
               "perf_animation" -> com.tavern.app.console.SettingsState.tavernPerfAnimEnabled()
+              "chat_memory_ghost" -> com.tavern.app.console.SettingsState.chatMemoryGhostEnabled()
               // The page still reads the retired long-memory key; answer with the current switch.
               "long_memory" -> com.tavern.app.console.SettingsState.chatMemoryEnabled()
               else -> false

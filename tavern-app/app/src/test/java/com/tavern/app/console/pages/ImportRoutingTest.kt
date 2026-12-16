@@ -148,7 +148,7 @@ class ImportRoutingTest {
         }
         val dest = File(root, "unpacked").apply { mkdirs() }
         try {
-            val names = unpackCardArchive(zip, dest).map { it.name }.sorted()
+            val names = unpackCardArchive(zip, dest).map { it.file.name }.sorted()
             assertEquals(listOf("阿乙.json", "阿甲.json"), names)
         } finally {
             root.deleteRecursively()

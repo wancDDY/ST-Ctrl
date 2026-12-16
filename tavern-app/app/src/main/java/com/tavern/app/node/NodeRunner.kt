@@ -5,9 +5,6 @@ import android.util.Log
 import com.tavern.app.ApplicationState
 import kotlinx.coroutines.*
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.Socket
-import java.net.URL
 
 class NodeRunner(private val context: Context) {
 
@@ -52,6 +49,38 @@ class NodeRunner(private val context: Context) {
             } finally {
                 try { socket.close() } catch (_: Exception) { }
             }
+        }
+
+        /** What is answering on the port, as far as an outside probe can tell. */
+        enum class PortHolder { STCTRL, SILLYTAVERN, OTHER }
+
+        /**
+         * Tells apart the three kinds of listener the default port can find.
+         *
+         * The memory router is this project's own endpoint and only a packed ST Ctrl core mounts
+         * it; the CSRF token route is SillyTavern's. A bare listener that answers neither is
+         * some other app, and guessing ST Ctrl for it sent the reader looking for a second
+         * install that did not exist.
+         */
+        fun probePortHolder(port: Int): PortHolder {
+            if (httpStatus(port, "/api/stctrl-memory/health") in 200..299) return PortHolder.STCTRL
+            if (httpStatus(port, "/csrf-token") in 200..299) return PortHolder.SILLYTAVERN
+            return PortHolder.OTHER
+        }
+
+        private fun httpStatus(port: Int, path: String): Int = try {
+            val conn = java.net.URL("http://127.0.0.1:$port$path").openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 700
+            conn.readTimeout = 700
+            conn.instanceFollowRedirects = false
+            try {
+                conn.responseCode
+            } finally {
+                try { conn.disconnect() } catch (_: Exception) { }
+            }
+        } catch (_: Exception) {
+            -1
         }
 
         /**
@@ -134,11 +163,28 @@ class NodeRunner(private val context: Context) {
     ): Result<Int> =
         withContext(Dispatchers.IO) {
             try {
-                if (nativeIsRunning() || isPortOpen(port)) {
+                if (nativeIsRunning()) {
                     Log.w(TAG, "Node already running, skipping start")
                     com.tavern.app.log.TavernLog.node("Node 已在运行，跳过启动")
                     NodeState.setRunning(port)
                     return@withContext Result.success(port)
+                }
+                // A listener that this process did not start is another install's core on the
+                // shared default port. Calling it running would hand the WebView a server from
+                // the other package and hide the fact that this one never came up.
+                if (isPortOpen(port)) {
+                    // The port being busy says nothing about who holds it: it can be another ST
+                    // Ctrl, a plain SillyTavern, or an unrelated app. Name only what the probe
+                    // can prove.
+                    val msg = when (probePortHolder(port)) {
+                        PortHolder.STCTRL -> "端口 $port 已被占用：旧版本的 ST Ctrl 还在运行"
+                        PortHolder.SILLYTAVERN -> "端口 $port 已被占用：SillyTavern 正在运行"
+                        PortHolder.OTHER -> "端口 $port 已被占用：其他应用正在使用这个端口"
+                    }
+                    Log.e(TAG, msg)
+                    com.tavern.app.log.TavernLog.node(msg)
+                    NodeState.setError(msg)
+                    return@withContext Result.failure(Exception(msg))
                 }
                 val startTime = System.currentTimeMillis()
                 Log.i(TAG, "Starting Node.js: dir=${coreDir.absolutePath}, port=$port")
@@ -243,18 +289,6 @@ class NodeRunner(private val context: Context) {
     }
 
     val isRunning: Boolean get() = nativeIsRunning()
-
-    private fun isPortOpen(port: Int): Boolean {
-        val sock = Socket()
-        return try {
-            sock.connect(java.net.InetSocketAddress("127.0.0.1", port), 500)
-            true
-        } catch (e: Exception) {
-            false
-        } finally {
-            try { sock.close() } catch (_: Exception) {}
-        }
-    }
 
     private external fun nativeStartNode(
         dataDir: String,

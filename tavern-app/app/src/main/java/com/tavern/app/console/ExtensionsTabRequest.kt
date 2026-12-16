@@ -13,8 +13,8 @@ object ExtensionsTabRequest {
     /** Landing on the extensions hub root again. */
     const val RESET_TAB = -1
 
-    /** The memory screen is the third sub-tab of the extensions hub. */
-    const val MEMORY_TAB = 2
+    /** The install terminal is the first row of the hub, filed under `plugins`. */
+    const val PLUGINS_TAB = 0
 
     private val _tab = MutableStateFlow<Int?>(null)
     val tab: StateFlow<Int?> = _tab

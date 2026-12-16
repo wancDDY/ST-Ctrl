@@ -4,7 +4,6 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,16 +20,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Warning
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -39,19 +37,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.tavern.app.backup.BackupEntry
 import com.tavern.app.console.ConsoleViewModel
 import com.tavern.app.console.SettingsState
+import com.tavern.app.console.components.AppAlertDialog
 import com.tavern.app.console.components.DialogConfirmButton
 import com.tavern.app.console.components.DialogDismissButton
 import com.tavern.app.console.components.PageScaffold
 import com.tavern.app.console.components.RoundedProgressBar
+import com.tavern.app.console.components.ListRow
 import com.tavern.app.console.components.SectionLabel
 import com.tavern.app.console.components.SoftActionButton
 import com.tavern.app.console.components.appTextFieldColors
@@ -61,7 +61,6 @@ import com.tavern.app.console.theme.AppRadius
 import com.tavern.app.console.theme.AppPanelShape
 import com.tavern.app.console.theme.AppCardShape
 import com.tavern.app.console.theme.AppSpacing
-import com.tavern.app.console.theme.rowPressable
 import com.tavern.app.console.theme.LocalAppColors
 import com.tavern.app.console.theme.LogColors
 import com.tavern.app.util.AppToast
@@ -70,7 +69,11 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
+fun BackupScreen(
+    viewModel: ConsoleViewModel,
+    onBack: () -> Unit,
+    onNavigate: (String) -> Unit = {},
+) {
     val context = LocalContext.current
     val progress by viewModel.backupProgress.collectAsState()
     val phase by viewModel.backupPhase.collectAsState()
@@ -81,18 +84,64 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
     var renameText by remember { mutableStateOf("") }
     var renameTargetEntry by remember { mutableStateOf<BackupEntry?>(null) }
     var pendingScope by remember { mutableStateOf(com.tavern.app.backup.AutoBackupWorker.getScope(context)) }
+    // The picker is a separate activity: when it returns, the form no longer knows that the tap
+    // which opened it was the start button, so that intent has to outlive the round trip.
+    var pendingStartAfterGrant by remember { mutableStateOf(false) }
+    var location by remember { mutableStateOf(SettingsState.backupLocation()) }
+    var publicName by remember { mutableStateOf<String?>(null) }
+    var showLocationDialog by remember { mutableStateOf(false) }
+    var savedTrees by remember { mutableStateOf(SettingsState.backupTreeLocations(context)) }
+    var currentTree by remember { mutableStateOf(SettingsState.backupTreeUri(context)) }
     val appColors = LocalAppColors.current
+
+    LaunchedEffect(Unit) {
+        // The document provider is a binder call: on the main thread it showed up as the page
+        // hitching on the way in, before anything had been drawn.
+        val activeName = withContext(Dispatchers.IO) {
+            runCatching {
+                viewModel.backupManager.publicTreeUri()?.let { uri ->
+                    androidx.documentfile.provider.DocumentFile.fromTreeUri(context, uri)?.name
+                }
+            }.getOrNull()
+        }
+        publicName = activeName
+        // An archive from before the list existed has one folder and no entry for it: the active
+        // one becomes the first entry, so the picker does not open on an empty list.
+        if (SettingsState.backupTreeLocations(context).isEmpty()) {
+            SettingsState.backupTreeUri(context).takeIf { it.isNotBlank() }?.let { uri ->
+                if (activeName != null) {
+                    SettingsState.rememberBackupTree(context, uri, activeName)
+                    savedTrees = SettingsState.backupTreeLocations(context)
+                }
+            }
+        }
+    }
 
     val publicFolderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri == null) {
+            pendingStartAfterGrant = false
             AppToast.show(context, "未选择公共备份文件夹", Toast.LENGTH_SHORT)
         } else {
             try {
                 viewModel.backupManager.persistTreePermission(uri)
+                val name = runCatching {
+                    androidx.documentfile.provider.DocumentFile.fromTreeUri(context, uri)?.name
+                }.getOrNull().orEmpty()
+                SettingsState.rememberBackupTree(context, uri.toString(), name)
+                savedTrees = SettingsState.backupTreeLocations(context)
                 SettingsState.setBackupLocation(context, "public")
-                viewModel.startBackup("1.0.0", pendingScope)
+                viewModel.invalidateBackupCache()
+                location = "public"
+                publicName = name
+                currentTree = uri.toString()
+                // The grant was the only thing standing between the reader and the backup, so the
+                // backup that asked for it runs now instead of waiting to be asked for again.
+                if (pendingStartAfterGrant) {
+                    pendingStartAfterGrant = false
+                    viewModel.startBackup("1.0.0", pendingScope)
+                }
             } catch (e: Exception) {
                 AppToast.show(context, "无法保存目录授权：${e.message}", Toast.LENGTH_LONG)
             }
@@ -110,24 +159,59 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
     LaunchedEffect(log.size) { if (log.isNotEmpty()) listState.animateScrollToItem(log.size) }
 
     PageScaffold(title = "创建备份", onBack = onBack) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = AppSpacing.page)
-        ) {
+        Column(modifier = Modifier.fillMaxSize()) {
             if (progress == null && result == null) {
-                Text(
-                    text = "备份哪些内容，由「备份内容」里的选项决定。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(AppSpacing.xl))
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    SectionLabel("手动备份")
+                    Text(
+                        text = "备份会打包下面选中的内容，存放在「位置」里的目录。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = AppSpacing.lg),
+                    )
+
+                    GroupLabel("内容")
+                    BackupScopeSection(
+                        scope = pendingScope,
+                        onBg = MaterialTheme.colorScheme.onBackground,
+                        muted = MaterialTheme.colorScheme.onSurfaceVariant,
+                        // The automatic backup page reads the same stored choice, so a switch set
+                        // here has to reach the worker or the next scheduled copy ignores it.
+                        onChange = { scope ->
+                            pendingScope = scope
+                            com.tavern.app.backup.AutoBackupWorker.setScope(context, scope)
+                        },
+                    )
+
+                    GroupLabel("位置")
+                    ListRow(
+                        icon = Icons.Outlined.Folder,
+                        title = when {
+                            location == "private" -> "应用私有目录"
+                            publicName.isNullOrBlank() -> "公共目录，未授权"
+                            else -> "公共目录，$publicName"
+                        },
+                        subtitle = "备份保存在这个目录",
+                        onClick = { showLocationDialog = true },
+                    )
+
+                }
+                // Pinned: the list of what gets packed runs past one screen, and the action that
+                // starts it should not be something to scroll for after reading it.
+                Spacer(modifier = Modifier.height(AppSpacing.md))
                 SoftActionButton(
                     text = "开始备份",
                     onClick = { showConfirm = true },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.page)
                 )
+                Spacer(modifier = Modifier.height(AppSpacing.lg))
             } else {
+                Column(modifier = Modifier.fillMaxSize().padding(horizontal = AppSpacing.page)) {
                 val isDone = result != null && result!!.isSuccess
                 val (current, total) = progress ?: (0 to 0)
                 val percent = if (isDone) 100 else if (total > 0) (current * 100 / total) else 0
@@ -159,7 +243,7 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "点按文件名可重命名",
+                            text = "文件名可重命名",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = AppAlpha.onSurfaceSecondary)
                         )
@@ -174,11 +258,19 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
                 )
                 if (!isDone && total > 0) {
                     Spacer(modifier = Modifier.height(AppSpacing.xs))
-                    Text(
-                        text = "$percent%  ($current/$total)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "$percent%  ($current/$total)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                        // Between files, not inside one: the copy stops at the next boundary and the
+                        // archive it was writing is discarded rather than published half-written.
+                        TextButton(onClick = { com.tavern.app.backup.BackupState.requestCancel() }) {
+                            Text("取消备份")
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(AppSpacing.md))
@@ -215,19 +307,39 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
                             SoftActionButton(text = "返回控制台", onClick = onBack, modifier = Modifier.fillMaxWidth())
                         },
                         onFailure = { e ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Warning,
-                                    contentDescription = null,
-                                    tint = appColors.error,
-                                    modifier = Modifier.size(AppDimens.iconSm)
-                                )
-                                Spacer(modifier = Modifier.width(AppSpacing.xs))
-                                Text(
-                                    text = "备份失败：${e.message}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = appColors.error
-                                )
+                            // Stopping on request is not a failure, and calling it one made the
+                            // reader look for a problem that does not exist. The partial archive
+                            // is deleted either way, which is what the second line says.
+                            val cancelled = e.message == com.tavern.app.backup.BackupState.CANCELLED_MESSAGE
+                            Column {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (!cancelled) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Warning,
+                                            contentDescription = null,
+                                            tint = appColors.error,
+                                            modifier = Modifier.size(AppDimens.iconSm)
+                                        )
+                                        Spacer(modifier = Modifier.width(AppSpacing.xs))
+                                    }
+                                    Text(
+                                        text = if (cancelled) "已取消备份" else "备份失败：${e.message}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = if (cancelled) {
+                                            MaterialTheme.colorScheme.onSurface
+                                        } else {
+                                            appColors.error
+                                        }
+                                    )
+                                }
+                                if (cancelled) {
+                                    Text(
+                                        text = "这次写到一半的文件已删除，没有留下不完整的备份。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = AppSpacing.xs)
+                                    )
+                                }
                             }
                             Spacer(modifier = Modifier.height(AppSpacing.sm))
                             SoftActionButton(
@@ -245,9 +357,10 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
             }
         }
     }
+        }
 
     if (showRenameDialog && renameTargetEntry != null) {
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { showRenameDialog = false },
             title = { Text("重命名备份", style = MaterialTheme.typography.titleMedium) },
             text = {
@@ -290,29 +403,62 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
         )
     }
 
+    // Switching between granted folders. The permission is re-taken every time: it can be gone
+    // while the uri is still in the list, and silently writing nowhere is worse than asking again.
+    fun useTree(uri: String) {
+        if (!viewModel.backupManager.selectTree(uri)) {
+            AppToast.show(context, "这个文件夹的授权已失效，请重新添加", Toast.LENGTH_LONG)
+            SettingsState.forgetBackupTree(context, uri)
+            savedTrees = SettingsState.backupTreeLocations(context)
+            return
+        }
+        viewModel.invalidateBackupCache()
+        location = "public"
+        currentTree = uri
+        publicName = savedTrees.firstOrNull { it.first == uri }?.second
+        showLocationDialog = false
+    }
+
+    if (showLocationDialog) {
+        BackupLocationDialog(
+            title = "备份位置",
+            location = location,
+            savedTrees = savedTrees,
+            currentTree = currentTree,
+            onDismiss = { showLocationDialog = false },
+            onPrivate = {
+                SettingsState.setBackupLocation(context, "private")
+                location = "private"
+                showLocationDialog = false
+            },
+            onSelectTree = { useTree(it) },
+            onRemoveTree = { uri ->
+                SettingsState.forgetBackupTree(context, uri)
+                savedTrees = SettingsState.backupTreeLocations(context)
+                // Removing the folder in use leaves nothing to write to, so the location falls
+                // back instead of pointing at a grant that is no longer remembered.
+                if (location == "public" && uri == currentTree) {
+                    SettingsState.setBackupLocation(context, "private")
+                    location = "private"
+                }
+            },
+            onAddFolder = {
+                showLocationDialog = false
+                publicFolderPicker.launch(null)
+            },
+        )
+    }
+
     if (showConfirm) {
-        var location by remember { mutableStateOf(SettingsState.backupLocation()) }
-        var scope by remember { mutableStateOf(pendingScope) }
-        AlertDialog(
+        // The page is the only place these two are chosen. Repeating the form here asked the
+        // reader to pick twice, and the dialog's own copy could disagree with the page's.
+        AppAlertDialog(
             onDismissRequest = { showConfirm = false },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = AppPanelShape,
             title = { Text("创建备份", style = MaterialTheme.typography.titleMedium) },
             text = {
-                // Capped so the dialog keeps its margins on a short screen: left to its content it
-                // grew until it touched both edges, which reads as a full-screen sheet with a
-                // rounded outline rather than as a dialog over the page.
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        // A share of the screen rather than a fixed height: 380dp fits a tall
-                        // phone and swallows a short one, where the dialog then ran to both edges.
-                        // A little over half leaves the title, the buttons and the dialog's own margin, and
-                        // still shows the first rows of the second section rather than cutting
-                        // the form at the fold.
-                        .heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.58f).dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
+                Column(Modifier.fillMaxWidth()) {
                     // The risk branch keeps the warning icon, not a red plate: a filled red
                     // banner in a dialog reads as an alarm bolted onto the form, and the
                     // sentence underneath already says what the risk is.
@@ -329,11 +475,11 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = if (scope.apiKeys) Icons.Outlined.Warning else Icons.Outlined.Info,
+                                imageVector = if (pendingScope.apiKeys) Icons.Outlined.Warning else Icons.Outlined.Info,
                                 contentDescription = null,
                                 // A warning is the same red everywhere in the app; the note case
                                 // keeps the neutral grey because it reports nothing wrong.
-                                tint = if (scope.apiKeys) {
+                                tint = if (pendingScope.apiKeys) {
                                     MaterialTheme.colorScheme.error
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -342,7 +488,7 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
                             )
                             Spacer(modifier = Modifier.width(AppSpacing.sm))
                             Text(
-                                text = if (scope.apiKeys) {
+                                text = if (pendingScope.apiKeys) {
                                     "备份里可能有 API key 与聊天记录等敏感内容，文件是明文 zip，请妥善保管。"
                                 } else {
                                     "不包含 API key，其余选中的内容照常写入。"
@@ -354,41 +500,20 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
                     }
 
                     Spacer(Modifier.height(AppSpacing.lg))
-                    SectionLabel("保存位置", modifier = Modifier.padding(start = 0.dp))
-                    // Said once for the group: a private file is deleted with the app, and that is
-                    // the only thing about the two locations a reader has to weigh.
+                    SectionLabel("保存位置", horizontalInset = 0.dp)
                     Text(
-                        text = "公共目录用系统文件夹选择器指定；应用私有目录仅本应用可访问，卸载应用会一并删除。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(bottom = AppSpacing.sm),
-                    )
-                    ChoiceRow(
-                        selected = location == "public",
-                        title = "公共目录",
-                        onSelect = { location = "public" }
-                    )
-                    ChoiceRow(
-                        selected = location == "private",
-                        title = "应用私有目录",
-                        onSelect = { location = "private" }
+                        text = locationSummary(location, publicName),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
 
                     Spacer(Modifier.height(AppSpacing.md))
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Spacer(Modifier.height(AppSpacing.md))
-                    SectionLabel("备份内容", modifier = Modifier.padding(start = 0.dp))
+                    SectionLabel("备份内容", horizontalInset = 0.dp)
                     Text(
-                        text = "默认使用自动备份中已选的内容；此处修改只对本次备份生效。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(bottom = AppSpacing.sm),
-                    )
-                    BackupScopeSection(
-                        scope = scope,
-                        onBg = MaterialTheme.colorScheme.onSurface,
-                        muted = MaterialTheme.colorScheme.onSurfaceVariant,
-                        onChange = { scope = it }
+                        text = pendingScope.selectedTitles().joinToString("、")
+                            .ifEmpty { "一项都没选" },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
             },
@@ -400,12 +525,12 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
                     text = "开始备份",
                     onClick = {
                         showConfirm = false
-                        pendingScope = scope
                         if (location == "public" && !viewModel.backupManager.hasPublicTreePermission()) {
+                            pendingStartAfterGrant = true
                             publicFolderPicker.launch(null)
                         } else {
                             SettingsState.setBackupLocation(context, location)
-                            viewModel.startBackup("1.0.0", scope)
+                            viewModel.startBackup("1.0.0", pendingScope)
                         }
                     }
                 )
@@ -418,34 +543,31 @@ fun BackupScreen(viewModel: ConsoleViewModel, onBack: () -> Unit) {
 }
 
 /**
- * One radio option. The label is the whole row: what a choice costs or where it puts the file is
- * said once, above the group, instead of repeating under every option. The row keeps the height a
- * two-line option had, so a group of these does not read as a stack of thin strips.
+ * Where the archive goes, in the same words the page's location row uses. The private folder is
+ * the only choice with a cost, and the confirmation is the last place that cost can be read.
+ */
+private fun locationSummary(location: String, publicName: String?): String = when {
+    location != "public" -> "应用私有目录，卸载应用会一并删除"
+    publicName.isNullOrBlank() -> "公共目录，尚未选择文件夹"
+    else -> "公共目录，$publicName"
+}
+
+/**
+ * A heading for one group inside a section. The page is divided into two sections, and the
+ * groups under them sit one level down: at the section's own size the four headings would read
+ * as four sections of equal weight.
  */
 @Composable
-private fun ChoiceRow(
-    selected: Boolean,
-    title: String,
-    onSelect: () -> Unit
-) {
-    Row(
-        // Inside a rounded dialog the press fill is rounded with it: a square-cornered band inset
-        // from the dialog edge is what made these two options look like a block that leaked out
-        // of another control.
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(AppCardShape)
-            .rowPressable(onClick = onSelect)
-            .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.md),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        RadioButton(selected = selected, onClick = null)
-        Column {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-        }
-    }
+private fun GroupLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(
+            start = AppSpacing.lg,
+            end = AppSpacing.lg,
+            top = AppSpacing.lg,
+            bottom = AppSpacing.sm,
+        ),
+    )
 }

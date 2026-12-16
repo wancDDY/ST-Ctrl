@@ -2,7 +2,6 @@ package com.tavern.app.console
 
 import android.util.Log
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -10,15 +9,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Archive
@@ -29,23 +24,24 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
@@ -56,28 +52,47 @@ import androidx.navigation.compose.rememberNavController
 import com.tavern.app.console.pages.*
 import com.tavern.app.console.components.pendingNoticeText
 import com.tavern.app.console.theme.LocalFluentMotion
+import com.tavern.app.console.tasks.TaskCenter
 import com.tavern.app.update.PeriodicUpdateChecker
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.unit.dp
+import com.tavern.app.console.theme.AppCardShape
 import com.tavern.app.console.theme.AppDimens
 import com.tavern.app.console.theme.AppSpacing
+import com.tavern.app.console.theme.ApplySystemBars
 import com.tavern.app.console.theme.LocalAppColors
-
-private data class ConsoleTab(
-    val route: String,
-    val label: String,
-    val icon: ImageVector
-)
+import com.tavern.app.console.theme.offsetSpring
+import com.tavern.app.console.components.BottomBarTab
+import com.tavern.app.console.components.ConsoleBottomBar
+import com.tavern.app.util.AppToast
+import kotlinx.coroutines.launch
+import androidx.compose.ui.input.pointer.pointerInput
 
 // Four top-level destinations. Sub-pages are pushed on top and hide the bar so
 // they keep the full height for lists and editors.
 private val ConsoleTabs = listOf(
-    ConsoleTab("home", "首页", Icons.Outlined.Home),
-    ConsoleTab("data", "数据", Icons.Outlined.Archive),
-    ConsoleTab("extensions", "扩展", Icons.Outlined.Extension),
-    ConsoleTab("settings", "设置", Icons.Outlined.Settings),
+    BottomBarTab("home", "首页", Icons.Outlined.Home),
+    BottomBarTab("data", "数据", Icons.Outlined.Archive),
+    BottomBarTab("extensions", "扩展", Icons.Outlined.Extension),
+    BottomBarTab("settings", "设置", Icons.Outlined.Settings),
 )
+
+// The fade is shorter than the travel: it only has to take the edge off the two pages meeting, and
+// a fade that outlasted the slide left the arriving page sitting at its final place while still
+// translucent.
+/** Back runs in one short move; see the pop transitions for why it is not a spring. */
+private const val POP_MS = 180
+
+private const val ROUTE_FADE_MS = 160
+
+// The one thing the notification permission is for: the running-service notice. The island is one
+// narrow slot, so the line names the purpose rather than arguing for it.
+private const val NOTIFICATION_NOTICE = "开启通知，显示运行状态"
+
+// Long enough to be read in the bar, short enough that the slot returns to the operations that
+// share it. Acting on the notice is optional, so it leaves rather than waiting to be dismissed.
+private const val NOTIFICATION_NOTICE_MS = 5_000L
 
 // Which top-level tab a sub-page belongs to, keyed by the route with its query
 // and path arguments stripped. Used to highlight the owning tab and to route
@@ -98,9 +113,11 @@ private val SubPageParent = mapOf(
     // belongs to that tab: pointing it at settings made Back land on a tab the
     // reader had never opened.
     "cache" to "data",
+    "memory_tasks" to "home",
     "update" to "settings",
     "access" to "home",
     "settings_optimize" to "settings",
+    "guide" to "settings",
     "settings_perf" to "settings",
     "settings_about" to "settings",
 )
@@ -124,31 +141,58 @@ private fun NavHostController.popOrHome() {
 private fun baseRoute(route: String?): String? =
     route?.substringBefore('?')?.substringBefore('/')
 
+/**
+ * Whether arriving at [route] may ask Navigation for a state saved under it.
+ *
+ * Only a tab that can be popped off the stack owns such a state. The graph's start destination is
+ * never popped, so it never owns one — and a `popUpTo` at it with `saveState` still records the
+ * stack being popped under its id. Asking for `restoreState` on the way to the start destination
+ * therefore does not land on it: it reinstalls that recorded stack, which is how a press on the
+ * home tab could put the reader back on the tab they had just left. Home has nothing to restore;
+ * the entry already there is reused instead.
+ */
+internal fun restoresSavedStateOnArrive(route: String, startDestination: String = "home"): Boolean =
+    route != startDestination
+
+/** What one press on a bottom-bar tab asks for. */
+internal enum class TabPressKind {
+    /** Already at this tab's root: go back to the top of the page. */
+    RESET,
+
+    /** One page down inside this tab: the press is the way out of its own sub-pages. */
+    POP_TO_TAB,
+
+    /** Another tab: switch to it. */
+    SWITCH,
+}
+
+/**
+ * How the bar should read a press on [tabRoute] from where the console is now.
+ *
+ * Pulled out of the click handler so the three cases stay pinned by tests: re-tapping the current
+ * tab resets its page, a press inside a tab pops back to its root, and anything else is a switch.
+ */
+internal fun tabPressFor(tabRoute: String, currentRoute: String?, selectedTabRoute: String?): TabPressKind =
+    when {
+        currentRoute == tabRoute -> TabPressKind.RESET
+        selectedTabRoute == tabRoute -> TabPressKind.POP_TO_TAB
+        else -> TabPressKind.SWITCH
+    }
+
 private fun selectedTabOf(route: String?): String? {
     val base = baseRoute(route) ?: return null
     return SubPageParent[base] ?: base
-}
-
-private fun coreUpdateTaskText(state: ConsoleViewModel.CoreUpdateState.Running): String {
-    // Once a cancel was accepted the task is no longer an update: naming the version being
-    // installed while the app is undoing that install read as two different operations.
-    if (state.cancelling) return state.phase
-    val phase = when {
-        state.phase.contains("停止") -> "停止服务"
-        state.phase.contains("下载") -> "下载核心"
-        state.phase.contains("安装")
-            || state.phase.contains("校验")
-            || state.phase.contains("恢复") -> "安装核心"
-        state.phase.contains("重启") -> "重启服务"
-        else -> "更新中"
-    }
-    return "正在更新核心 v${state.version}，$phase"
 }
 
 @Composable
 fun ConsoleNavHost(
     onBack: () -> Unit,
     startRoute: String = "home",
+    /**
+     * Increments when the console is entered from the tavern. The nav graph survives that trip, so
+     * this is what pulls it back to the home tab instead of leaving the reader where they were.
+     */
+    returnToHomeKey: Int = 0,
     onStartRouteApplied: () -> Unit = {},
     tavernInBackground: Boolean = false,
     onEnterTavern: () -> Unit,
@@ -156,7 +200,12 @@ fun ConsoleNavHost(
     onRestartNode: () -> Unit = {},
     onStopNode: () -> Unit = {},
     onStartNode: () -> Unit = {},
-    onCancelEnterTavern: () -> Unit = {}
+    onCancelEnterTavern: () -> Unit = {},
+    /**
+     * Opens the system permission dialog for notifications. Called only from the home tab's notice,
+     * which is where the reader is told what the notifications carry.
+     */
+    onRequestNotificationPermission: () -> Unit = {}
 ) {
     val navController: NavHostController = rememberNavController()
     val activity = LocalContext.current as? androidx.activity.ComponentActivity
@@ -169,6 +218,39 @@ fun ConsoleNavHost(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
 
+    // The bar icons live on the window rather than in the composition, so the switch on the
+    // settings page redrew the page and left the icons in the mode the app started in until the
+    // window was re-applied on the next return. Reading the state here keeps the two in step.
+    val isDark by ThemeState.isDarkMode.collectAsState()
+    ApplySystemBars(isDark)
+
+    // Short reports from every page — saved, copied, failed — are drawn in the console itself,
+    // above the tab bar, where the reader is already looking. The platform toast remains the
+    // fallback for callers that run while the console is not composed, such as the tavern's
+    // WebView. A new report replaces the one on screen, the way a toast replaces its predecessor,
+    // instead of queueing behind it for four seconds.
+    val snackbarHostState = remember { SnackbarHostState() }
+    DisposableEffect(Unit) {
+        AppToast.attachHost()
+        onDispose { AppToast.detachHost() }
+    }
+    LaunchedEffect(Unit) {
+        var showing: kotlinx.coroutines.Job? = null
+        AppToast.messages.collect { message ->
+            showing?.cancel()
+            showing = launch {
+                snackbarHostState.showSnackbar(
+                    message = message.text,
+                    duration = if (message.duration == android.widget.Toast.LENGTH_LONG) {
+                        SnackbarDuration.Long
+                    } else {
+                        SnackbarDuration.Short
+                    },
+                )
+            }
+        }
+    }
+
     val initialRoute = if (startRoute == "update") "update?summary=false" else startRoute
     LaunchedEffect(initialRoute) {
         if (initialRoute != "home" && navController.currentDestination?.route == "home") {
@@ -180,175 +262,54 @@ fun ConsoleNavHost(
         if (initialRoute != "home") onStartRouteApplied()
     }
 
-    // Collect long-running task state declared on the shared ViewModel so the
-    // home top bar keeps showing progress after the user navigates away.
-    val backupState by viewModel.backupState.collectAsState()
-    val restoreOpState by viewModel.restoreState.collectAsState()
-    val coreUpdateState by viewModel.coreUpdateState.collectAsState()
-    val memoryTaskRunning by MemoryTaskState.running.collectAsState()
-    val memoryScanRunning by MemoryScanState.running.collectAsState()
-    // Work this app did not start — a rebuild, an index build — is only visible by asking. The
-    // port is read from settings rather than probed: a scan every few seconds would cost more
-    // requests than the answer is worth.
-    val remoteMemoryTasks by MemoryRemoteTasks.tasks.collectAsState()
+    // Long-running work is registered with TaskCenter by the objects that own it; the host hands
+    // over the two operations its view model holds and reads the one list back. Nothing here
+    // decides what runs or in which order the island shows it.
+    LaunchedEffect(viewModel) {
+        TaskCenter.bindOperations(viewModel.backupState, viewModel.restoreState)
+    }
+    // The notice is printed while the console is on screen; an operation that ends while the
+    // reader is in the tavern printed nothing there and prints nothing on return.
+    DisposableEffect(Unit) {
+        TaskCenter.setConsoleVisible(true)
+        onDispose { TaskCenter.setConsoleVisible(false) }
+    }
     val nodeRunning by com.tavern.app.node.NodeState.state.collectAsState()
     LaunchedEffect(nodeRunning) {
+        // The polling itself lives outside this screen: work that keeps running after the page is
+        // gone has to keep being reported after the page is gone. It also finds the port on its
+        // own and keeps looking: this effect only runs again when the node state changes, so a
+        // lookup that found nothing here left the island empty for the rest of the session.
         if (nodeRunning != com.tavern.app.node.NodeState.State.RUNNING) {
-            MemoryRemoteTasks.clear()
+            TaskCenter.stop()
             return@LaunchedEffect
         }
-        // Found once and kept: the service does not move while it runs, and probing the range
-        // every few seconds would cost more requests than the answer is worth.
-        var port: Int? = null
-        while (true) {
-            if (port == null) port = AgentClient.findPort()
-            if (port == null) MemoryRemoteTasks.clear() else MemoryRemoteTasks.poll(port)
-            kotlinx.coroutines.delay(3000)
-        }
+        TaskCenter.watch()
     }
-    val extensionInstall by com.tavern.app.console.pages.ExtensionInstall.progress.collectAsState()
-    val backupRunning by com.tavern.app.backup.BackupState.running.collectAsState()
-    val backupDetail by com.tavern.app.backup.BackupState.detail.collectAsState()
     val backupReminder by com.tavern.app.backup.BackupState.reminder.collectAsState()
-    // Everything that outlives the page that started it. The island names the single entry when
-    // there is one and counts them when there are more, so the order here is priority: the first
-    // entry is the one a single-task tap follows. Quick, reader-blocking operations come first;
-    // a memory pass runs for minutes behind them.
-    val activeTasks: List<ConsoleTask> = buildList {
-        (backupState as? ConsoleViewModel.OpState.Running)?.let { state ->
-            add(
-                ConsoleTask(
-                    ConsoleTask.BACKUP,
-                    if (state.current > 0) "正在备份 ${state.current}/${state.total}" else "正在备份"
-                )
-            )
-        }
-        // An automatic backup runs outside the page that owns the manual one, so its
-        // stop of the core would otherwise look like the service died on its own.
-        if (backupRunning && backupState !is ConsoleViewModel.OpState.Running) {
-            add(ConsoleTask(ConsoleTask.AUTO_BACKUP, "自动备份中", backupDetail))
-        }
-        (restoreOpState as? ConsoleViewModel.OpState.Running)?.let { state ->
-            add(
-                ConsoleTask(
-                    ConsoleTask.RESTORE,
-                    if (state.current > 0) "正在还原 ${state.current}/${state.total}" else "正在还原"
-                )
-            )
-        }
-        (coreUpdateState as? ConsoleViewModel.CoreUpdateState.Running)?.let { state ->
-            add(ConsoleTask(ConsoleTask.CORE_UPDATE, coreUpdateTaskText(state)))
-        }
-        extensionInstall?.let { install ->
-            add(
-                ConsoleTask(
-                    ConsoleTask.EXTENSION_INSTALL,
-                    if (install.updateFrom != null) {
-                        "正在更新 ${install.name}"
-                    } else {
-                        "正在安装 ${install.name}"
-                    },
-                    install.phase
-                )
-            )
-        }
-        memoryScanRunning?.let { scan ->
-            add(
-                ConsoleTask(
-                    ConsoleTask.MEMORY_SCAN,
-                    "收录旧聊天",
-                    // The progress line carries a chat name and two counters on separate lines;
-                    // the panel shows one line per task, so the break becomes a separator.
-                    scan.text.replace('\n', ' ')
-                )
-            )
-        }
-        // The runtime knows about every pass; the flow above knows only the one this app sent.
-        // Its answer wins when it has one, because a rebuild and an index build never pass
-        // through here at all.
-        if (remoteMemoryTasks.isNotEmpty()) {
-            add(
-                ConsoleTask(
-                    ConsoleTask.MEMORY,
-                    MemoryRemoteTasks.label(remoteMemoryTasks),
-                    remoteMemoryTasks.firstOrNull()?.let { first ->
-                        when {
-                            first.total > 0 -> first.done.toString() + " / " + first.total
-                            first.batch > 0 -> "第 " + first.batch + " 批"
-                            else -> null
-                        }
-                    },
-                )
-            )
-        } else memoryTaskRunning?.let { task ->
-            add(
-                ConsoleTask(
-                    // The chat is what this label has to carry. The island exists so the reader
-                    // can get back to that pass, and only the chat says which one it is; which
-                    // batch it is on rides along as the detail line.
-                    ConsoleTask.MEMORY,
-                    "整理记忆 ${task.chatTitle}",
-                    task.detail,
-                )
-            )
-        }
+    val activeTasks by TaskCenter.active.collectAsState()
+
+    /**
+     * Opens the task centre, whatever is running.
+     *
+     * Sending each kind of work to the page that started it made one pill lead to five different
+     * screens depending on what the reader cannot see. One page lists every running task: one
+     * destination, and no mapping to keep in step.
+     */
+    fun gotoTask() {
+        navController.navigate("memory_tasks") { launchSingleTop = true }
     }
 
-    // One-shot completion notice. The raw state stays at Done, so track the
-    // operation that actually entered Running instead of inferring from Done.
-    var trackedTask by remember { mutableStateOf<String?>(null) }
-    var doneNotice by remember { mutableStateOf<com.tavern.app.console.components.CompletionNotice?>(null) }
+    // One-shot completion notice. The center decides when an operation ends and what its ending
+    // says; the slot it takes is this screen's to time.
     var versionNoticeText by remember { mutableStateOf<String?>(null) }
     var updateNoticeText by remember { mutableStateOf<String?>(null) }
-    val runningTask = activeTasks.firstOrNull()?.kind
-    LaunchedEffect(backupState, restoreOpState, coreUpdateState) {
-        if (runningTask != null) {
-            trackedTask = runningTask
-            if (doneNotice != null) {
-                doneNotice = null
-            }
-        } else if (trackedTask != null) {
-            val notice = when (trackedTask) {
-                "backup" -> (backupState as? ConsoleViewModel.OpState.Done)?.let {
-                    com.tavern.app.console.components.CompletionNotice(
-                        success = it.success,
-                        text = if (it.success) "备份完成" else "备份失败"
-                    )
-                }
-                "restore" -> (restoreOpState as? ConsoleViewModel.OpState.Done)?.let {
-                    com.tavern.app.console.components.CompletionNotice(
-                        success = it.success,
-                        text = if (it.success) "还原完成" else "还原失败"
-                    )
-                }
-                "core_update" ->
-                    (coreUpdateState as? ConsoleViewModel.CoreUpdateState.Done)?.let {
-                        com.tavern.app.console.components.CompletionNotice(
-                            // A cancelled update is not a failure: the message says what happened,
-                            // and the glyph stays neutral rather than reporting an error.
-                            success = it.success || it.cancelled,
-                            text = if (it.cancelled) {
-                                it.message
-                            } else if (it.success) {
-                                "核心更新完成"
-                            } else {
-                                "核心更新失败"
-                            }
-                        )
-                    }
-                else -> null
-            }
-            if (notice != null) {
-                doneNotice = notice
-                trackedTask = null
-            }
-        }
-    }
+    val doneNotice by TaskCenter.notice.collectAsState()
 
     LaunchedEffect(doneNotice) {
         if (doneNotice != null) {
             kotlinx.coroutines.delay(2600)
-            doneNotice = null
+            TaskCenter.dismissNotice()
         }
     }
 
@@ -409,6 +370,37 @@ fun ConsoleNavHost(
         }
     }
 
+    // Notifications are asked for here rather than at launch: the sentence about what they carry
+    // has to be on screen before the system dialog is, and at launch there is no screen yet. The
+    // slot is shared with the notices above, so the ask waits for them and shows once a session;
+    // the answer is kept either way, so a refusal is not put in front of the reader again.
+    var notificationNoticeText by remember { mutableStateOf<String?>(null) }
+    var notificationNoticeShown by remember { mutableStateOf(false) }
+    LaunchedEffect(currentRoute, activeTasks, doneNotice, versionNoticeText, updateNoticeText) {
+        if (notificationNoticeShown) return@LaunchedEffect
+        if (currentRoute != "home") return@LaunchedEffect
+        // The island is one slot: a running operation and a report both outrank a sentence that
+        // can wait for the next quiet moment on this tab.
+        if (activeTasks.isNotEmpty()) return@LaunchedEffect
+        if (doneNotice != null || versionNoticeText != null || updateNoticeText != null) {
+            return@LaunchedEffect
+        }
+        if (!PeriodicUpdateChecker.shouldRequestNotificationPermission(context)) {
+            return@LaunchedEffect
+        }
+        notificationNoticeShown = true
+        notificationNoticeText = NOTIFICATION_NOTICE
+    }
+
+    // The line leaves on its own after a few seconds. The wait lives here rather than at the end
+    // of the gate above: that effect restarts whenever the slot's other occupants change, and a
+    // restart cancels the wait, which took the line down in the same frame it went up.
+    LaunchedEffect(notificationNoticeText) {
+        if (notificationNoticeText == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(NOTIFICATION_NOTICE_MS)
+        notificationNoticeText = null
+    }
+
     // Back on a sub-page pops it; back on a top-level tab leaves the console.
     BackHandler {
         if (!navController.popBackStack()) onBack()
@@ -432,20 +424,28 @@ fun ConsoleNavHost(
     ) {
         val tabOrder = ConsoleTabs.map { it.route }
         // Where the arriving page comes from and how far it travels. One rule feeds all four
-        // transition slots below so they stay mirror images: a page that slides in while the one
-        // it replaces sits still reads as a swap, not as a move.
-        val moveOf = { fromRoute: String?, toRoute: String?, popping: Boolean ->
+        // slots below so they stay mirror images: a page that slides in while the one it replaces
+        // sits still reads as a swap, not as a move.
+        //
+        // One move for every route change, in the direction the reader went: a tab follows the
+        // bar's own order, a sub-page arrives from the trailing edge and a pop undoes that. A
+        // cross-fade was tried for tabs and taken back out — with both pages fading in place the
+        // content looks like it grows out of the middle instead of arriving from a side, and the
+        // console then had two different page transitions.
+        val travelOf = { fromRoute: String?, toRoute: String?, popping: Boolean ->
             val from = fromRoute?.let { tabOrder.indexOf(it) } ?: -1
             val to = toRoute?.let { tabOrder.indexOf(it) } ?: -1
             when {
-                // Sibling tabs: a short move along the bar's own order.
-                from >= 0 && to >= 0 && from != to -> if (to > from) 1 to 10 else -1 to 10
-                // A sub-page arrives from the trailing edge; a pop undoes that.
-                popping -> -1 to 8
-                else -> 1 to 8
+                from >= 0 && to >= 0 && from != to -> (if (to > from) 1 else -1) to 6
+                popping -> -1 to 6
+                else -> 1 to 6
             }
         }
         Box(modifier = Modifier.weight(1f).imePadding()) {
+            // Remounted when the reader comes back from the tavern, so the graph starts at home
+            // again. Navigating there instead played the page slide while the screen was still
+            // cross-fading in, and the two motions together read as the page stretching open.
+            key(returnToHomeKey) {
             NavHost(
                 navController = navController,
                 startDestination = "home",
@@ -457,42 +457,45 @@ fun ConsoleNavHost(
                 // consumed as they are applied, so a surface that pads for the keyboard itself (the
                 // file editor) sees nothing left to add and is not padded twice.
                 modifier = Modifier.fillMaxSize(),
-                // Both halves of a move run at one length and finish together: the page that
-                // leaves steps aside by half the distance while the one arriving covers the
-                // rest. Fading the old page out in 75ms against a 250ms entrance left a blank
-                // surface on screen for most of the move, which is what made a tab change read
-                // as a redraw rather than as travel.
+                // The travel is a spring so a half-finished move can be reversed by the next press
+                // and continue from where it got to; the cross-fade stays a tween, because alpha
+                // above 1 clamps and the overshoot would show as the page pausing at the end. The
+                // page that leaves steps aside by half the distance and clears early: fading it
+                // over the whole move left two half-transparent pages on screen at once.
                 enterTransition = {
-                    val (sign, span) = moveOf(
+                    val (sign, span) = travelOf(
                         initialState.destination.route, targetState.destination.route, false
                     )
-                    slideInHorizontally(tween(motion.pageMs, easing = motion.easingMove)) {
-                        sign * it / span
-                    } + fadeIn(tween(motion.pageMs, easing = motion.easingMove))
+                    slideInHorizontally(
+                        animationSpec = motion.offsetSpring(motion.pageF),
+                    ) { sign * it / span } + fadeIn(tween(ROUTE_FADE_MS, easing = motion.easingMove))
                 },
                 exitTransition = {
-                    val (sign, span) = moveOf(
+                    val (sign, span) = travelOf(
                         initialState.destination.route, targetState.destination.route, false
                     )
-                    slideOutHorizontally(tween(motion.pageMs, easing = motion.easingMove)) {
-                        -sign * it / (span * 2)
-                    } + fadeOut(tween(motion.pageMs, easing = motion.easingMove))
+                    slideOutHorizontally(
+                        animationSpec = motion.offsetSpring(motion.pageF),
+                    ) { -sign * it / (span * 2) } + fadeOut(tween(ROUTE_FADE_MS, easing = motion.easingMove))
                 },
+                // Back is one short horizontal move, the form WeChat and Quark use. A spring here
+                // ran long enough that the leaving page was still on screen, and still taking
+                // touches, well after the reader had aimed at the next one.
                 popEnterTransition = {
-                    val (sign, span) = moveOf(
+                    val (sign, span) = travelOf(
                         initialState.destination.route, targetState.destination.route, true
                     )
-                    slideInHorizontally(tween(motion.pageMs, easing = motion.easingMove)) {
-                        sign * it / span
-                    } + fadeIn(tween(motion.pageMs, easing = motion.easingMove))
+                    slideInHorizontally(
+                        animationSpec = tween(POP_MS, easing = motion.easingMove),
+                    ) { sign * it / span } + fadeIn(tween(POP_MS, easing = motion.easingMove))
                 },
                 popExitTransition = {
-                    val (sign, span) = moveOf(
+                    val (sign, span) = travelOf(
                         initialState.destination.route, targetState.destination.route, true
                     )
-                    slideOutHorizontally(tween(motion.pageMs, easing = motion.easingMove)) {
-                        -sign * it / (span * 2)
-                    } + fadeOut(tween(motion.pageMs, easing = motion.easingMove))
+                    slideOutHorizontally(
+                        animationSpec = tween(POP_MS, easing = motion.easingMove),
+                    ) { -sign * it / (span * 2) } + fadeOut(tween(POP_MS / 2, easing = motion.easingMove))
                 }
             ) {
                 composable("home") {
@@ -501,6 +504,7 @@ fun ConsoleNavHost(
                         onCancelEnterTavern = onCancelEnterTavern,
                         tavernInBackground = tavernInBackground,
                         onRefreshTavern = onRefreshTavern,
+                        onStartNode = onStartNode,
                         onRestartNode = onRestartNode,
                         onNavigate = { route -> navController.navigateRoute(route) },
                         tasks = activeTasks,
@@ -508,7 +512,11 @@ fun ConsoleNavHost(
                         versionNoticeText = versionNoticeText,
                         updateNoticeText = updateNoticeText,
                         backupNoticeText = backupReminder,
-                        backupInProgress = backupRunning,
+                        notificationNoticeText = notificationNoticeText,
+                        onNotificationNoticeClick = {
+                            notificationNoticeText = null
+                            onRequestNotificationPermission()
+                        },
                         onBackupNoticeClick = {
                             com.tavern.app.backup.BackupState.clearReminder()
                             navController.navigate("backup_run") { launchSingleTop = true }
@@ -523,25 +531,7 @@ fun ConsoleNavHost(
                             // to know what changed: the page opens the release notes for it.
                             navController.navigate("update?summary=false&log=true") { launchSingleTop = true }
                         },
-                        onGotoTask = { kind ->
-                            // Each entry names the screen that owns the work. The two that live under
-                            // the extensions hub also have to name where inside it the work is: that
-                            // screen keeps its own remembered sub-tab, so arriving is not enough.
-                            val target = when (kind) {
-                                ConsoleTask.BACKUP -> "backup_run"
-                                ConsoleTask.AUTO_BACKUP -> "backup_monitor"
-                                ConsoleTask.RESTORE -> "restore"
-                                ConsoleTask.CORE_UPDATE -> "update?summary=false"
-                                ConsoleTask.EXTENSION_INSTALL -> {
-                                    ExtensionsTabRequest.request(0)
-                                    "extensions"
-                                }
-                                ConsoleTask.MEMORY_SCAN -> "memory_tasks"
-                                ConsoleTask.MEMORY -> "memory_tasks"
-                                else -> "home"
-                            }
-                            navController.navigate(target) { launchSingleTop = true }
-                        }
+                        onGotoTask = { gotoTask() }
                     )
                 }
                 composable("data") {
@@ -579,19 +569,37 @@ fun ConsoleNavHost(
                 composable("settings_about") {
                     SettingsAboutScreen(onBack = { navController.popOrHome() })
                 }
+                composable("guide") {
+                    GuideScreen(onBack = { navController.popOrHome() })
+                }
 
                 composable("backup_run") {
-                    BackupScreen(viewModel = viewModel, onBack = { navController.popOrHome() })
+                    BackupScreen(
+                        viewModel = viewModel,
+                        onBack = { navController.popOrHome() },
+                        onNavigate = { route -> navController.navigateRoute(route) },
+                    )
+                }
+                composable("auto_backup") {
+                    AutoBackupScreen(
+                        viewModel = viewModel,
+                        onBack = { navController.popBackStack() },
+                    )
                 }
                 composable("backup_monitor") {
                     BackupMonitorScreen(onBack = { navController.popOrHome() })
                 }
                 composable("memory_tasks") {
-                    com.tavern.app.console.pages.MemoryTasksScreen(onBack = { navController.popOrHome() })
+                    com.tavern.app.console.pages.TaskCenterScreen(onBack = { navController.popOrHome() })
                 }
-                composable("restore") {
+                composable("restore") { entry ->
+                    val currentEntry by navController.currentBackStackEntryAsState()
                     RestoreScreen(
                         viewModel = viewModel,
+                        // False the moment this destination stops being the current one, which is
+                        // before its exit animation ends. The rows stop answering, so a tap aimed
+                        // at the next page cannot open this page's detail sheet on the way out.
+                        interactive = entry.id == currentEntry?.id,
                         onBack = { navController.popOrHome() },
                         // Restoring restarts the core, and a restart re-lays the graph under the
                         // dialog that is still on screen; when the pop finds no home entry it
@@ -609,9 +617,6 @@ fun ConsoleNavHost(
                             navController.navigate("files/${java.net.URLEncoder.encode(path, "UTF-8")}")
                         }
                     )
-                }
-                composable("auto_backup") {
-                    AutoBackupScreen(viewModel = viewModel, onBack = { navController.popOrHome() })
                 }
                 composable("status") {
                     ServerStatusScreen(
@@ -642,7 +647,7 @@ fun ConsoleNavHost(
                         }
                     )
                 ) { backStackEntry ->
-                    CoreUpdateScreen(
+                    VersionScreen(
                         viewModel = viewModel,
                         onBack = { navController.popOrHome() },
                         initialVersionSummaryExpanded = backStackEntry.arguments?.getBoolean("summary") == true,
@@ -662,6 +667,18 @@ fun ConsoleNavHost(
                     val path = java.net.URLDecoder.decode(backStackEntry.arguments?.getString("path") ?: "", "UTF-8")
                     FileManagerScreen(onBack = { navController.popOrHome() }, initialPath = path)
                 }
+            }
+
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = AppSpacing.lg, vertical = AppSpacing.md),
+            ) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    shape = AppCardShape,
+                )
             }
 
             // Sits over the page rather than in it: switching a startup-only option is a decision
@@ -695,70 +712,54 @@ fun ConsoleNavHost(
                 )
             }
         }
-
-        run {
-            // Under adjustResize the window shrinks for the keyboard, so the tab bar
-            // ends up sitting on top of the input field and reads as if it followed it.
-            // Collapsed while the keyboard is up, the way chat apps behave.
-            val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-            // The bar draws edge to edge, so its own height has to leave the
-            // system's bottom inset on top of the space the tabs need. Capping the
-            // container at the tab height alone let NavigationBar spend part of that
-            // height on its inset padding, which pushed the labels under the phone's
-            // navigation bar on devices that still have one.
-            val navigationBottom = WindowInsets.navigationBars
-                .asPaddingValues()
-                .calculateBottomPadding()
-            val barHeight by animateDpAsState(
-                targetValue = if (imeVisible) 0.dp else AppDimens.navBarHeight + navigationBottom,
-                label = "navBarHeight",
-            )
-            // Container is capped so the bar stops eating vertical space; the
-            // system inset is handled by the bar itself (no extra padding).
-            NavigationBar(
-                modifier = Modifier.height(barHeight),
-                containerColor = MaterialTheme.colorScheme.surface,
-                tonalElevation = 0.dp,
-            ) {
-                ConsoleTabs.forEach { tab ->
-                    NavigationBarItem(
-                        selected = selectedTabRoute == tab.route,
-                        onClick = {
-                            // The extensions hub keeps sub-pages as internal state, so its
-                            // nav route stays "extensions" while a sub-page is open.
-                            // Re-tapping the tab resets that internal state; crossing
-                            // tabs still goes through the nav controller like every other tab.
-                            when {
-                                currentRoute != tab.route -> {
-                                    if (tab.route == "extensions") {
-                                        ExtensionsTabRequest.request(ExtensionsTabRequest.RESET_TAB)
-                                    }
-                                    navController.navigate(tab.route) {
-                                        popUpTo(navController.graph.startDestinationId) {
-                                            inclusive = false
-                                        }
-                                        launchSingleTop = true
-                                    }
-                                }
-                                tab.route == "extensions" -> {
-                                    // Already on the extensions tab: reset the internal
-                                    // sub-page state without re-navigating (no rebuild flicker).
-                                    ExtensionsTabRequest.request(ExtensionsTabRequest.RESET_TAB)
-                                }
-                            }
-                        },
-                        icon = {
-                            Icon(
-                                tab.icon,
-                                contentDescription = null,
-                                modifier = Modifier.size(AppDimens.iconMd),
-                            )
-                        },
-                        label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) }
-                    )
-                }
-            }
         }
+
+        ConsoleBottomBar(
+            tabs = ConsoleTabs,
+            selectedTabRoute = selectedTabRoute,
+            onSelect = { tab ->
+                // The extensions hub keeps sub-pages as internal state, so its
+                // nav route stays "extensions" while a sub-page is open.
+                // Re-tapping the tab resets that internal state; crossing
+                // tabs still goes through the nav controller like every other tab.
+                fun openTab() {
+                    navController.navigate(tab.route) {
+                        // A tab the reader left keeps what it was showing: the
+                        // scroll position, the open block, the filter. Without
+                        // these the entry is destroyed on the way out and rebuilt
+                        // from the top on the way back, which is what makes a tab
+                        // bar feel like four separate pages rather than four
+                        // places in one.
+                        popUpTo(navController.graph.startDestinationId) {
+                            saveState = true
+                            inclusive = false
+                        }
+                        // Never for the start destination: see [restoresSavedStateOnArrive].
+                        restoreState = restoresSavedStateOnArrive(tab.route)
+                        launchSingleTop = true
+                    }
+                }
+                when (tabPressFor(tab.route, currentRoute, selectedTabRoute)) {
+                    TabPressKind.RESET -> {
+                        // At this tab's root already: the press has nowhere to go, so it does
+                        // what the same press does in every other app and returns the page to
+                        // the top.
+                        if (tab.route == "extensions") {
+                            ExtensionsTabRequest.request(ExtensionsTabRequest.RESET_TAB)
+                        } else {
+                            TabScrollRequest.request(tab.route)
+                        }
+                    }
+                    // Inside this tab, one page down. Restoring the tab's saved stack would put
+                    // the reader back on the page they are already looking at, so the press would
+                    // read as ignored; the tab is the way out of its own sub-pages.
+                    TabPressKind.POP_TO_TAB -> {
+                        if (!navController.popBackStack(tab.route, inclusive = false)) openTab()
+                    }
+                    TabPressKind.SWITCH -> openTab()
+                }
+            },
+        )
     }
 }
 
@@ -770,9 +771,30 @@ private fun NavHostController.navigateRoute(route: String) {
     // page and Back disagrees with the highlighted tab.
     if (owner != null && owner != selectedTabOf(currentDestination?.route)) {
         navigate(owner) {
-            popUpTo(graph.startDestinationId) { inclusive = false }
+            // Saved, not restored: this hop is about to push the page the caller asked for, and
+            // restoring the tab's own stack first would leave whatever was open under it, so
+            // Back would land on a page nobody navigated to.
+            popUpTo(graph.startDestinationId) {
+                saveState = true
+                inclusive = false
+            }
             launchSingleTop = true
         }
     }
+    // A tab replaces the stack instead of piling onto it: the bottom bar treats tabs as
+    // siblings, and a route that keeps appending them makes Back walk through every visit.
+    // The state saved on the way out is what lets a tab come back as it was left.
+    if (owner == null && ConsoleTabs.any { it.route == destination }) {
+        navigate(destination) {
+            popUpTo(graph.startDestinationId) {
+                saveState = true
+                inclusive = false
+            }
+            restoreState = restoresSavedStateOnArrive(destination)
+            launchSingleTop = true
+        }
+        return
+    }
     navigate(destination) { launchSingleTop = true }
 }
+

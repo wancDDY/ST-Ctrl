@@ -4,16 +4,8 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -25,36 +17,45 @@ import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Unarchive
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.documentfile.provider.DocumentFile
-import com.tavern.app.console.components.DialogDismissButton
+import com.tavern.app.console.pages.BackupLocationDialog
 import com.tavern.app.console.components.ListGroup
 import com.tavern.app.console.components.ListRow
 import com.tavern.app.console.components.SectionLabel
-import com.tavern.app.console.theme.AppDimens
-import com.tavern.app.console.theme.AppPanelShape
-import com.tavern.app.console.theme.AppRadius
 import com.tavern.app.console.theme.AppSpacing
-import com.tavern.app.console.theme.rowPressable
 import com.tavern.app.util.AppToast
 import com.tavern.app.util.FormatUtils
 
 // Data tab. The folder grant is shown as its own entry so it can be inspected
 // and changed at any time, not only during the first backup.
+
+/**
+ * What the grant row read last time.
+ *
+ * Reading the folder name goes through the document provider, so it cannot be done during
+ * composition. Starting from null made the row paint the unauthorized label for a frame and then
+ * settle on the folder's name — the tab looked like it had lost and regained the grant every time
+ * it opened. The grant only changes when the reader picks a folder, and that path updates this too.
+ */
+private object FolderGrant {
+    var name: String? = null
+    var granted: Boolean? = null
+}
 
 @Composable
 fun ConsoleDataTab(
@@ -64,17 +65,32 @@ fun ConsoleDataTab(
     val context = LocalContext.current
     var location by remember { mutableStateOf(SettingsState.backupLocation()) }
     var showFolderDialog by remember { mutableStateOf(false) }
-    var hasPublicGrant by remember { mutableStateOf(viewModel.backupManager.hasPublicTreePermission()) }
-    var folderName by remember { mutableStateOf<String?>(null) }
+    // Assume the grant until it has been read. Reading it means opening the tree through the
+    // document provider, and doing that on the composition thread is what made the tab hitch.
+    var hasPublicGrant by remember { mutableStateOf(FolderGrant.granted ?: true) }
+    var folderName by remember { mutableStateOf(FolderGrant.name) }
+    var savedTrees by remember { mutableStateOf(SettingsState.backupTreeLocations(context)) }
+    var currentTree by remember { mutableStateOf(SettingsState.backupTreeUri(context)) }
     val storageInfo by viewModel.storageInfo.collectAsState()
+    val scope = rememberCoroutineScope()
 
-    val refreshFolderName = {
-        folderName = runCatching {
-            viewModel.backupManager.publicTreeUri()?.let { uri ->
-                DocumentFile.fromTreeUri(context, uri)?.name
+    val refreshFolderName: () -> Unit = {
+        scope.launch {
+            val name = withContext(Dispatchers.IO) {
+                runCatching {
+                    viewModel.backupManager.publicTreeUri()?.let { uri ->
+                        DocumentFile.fromTreeUri(context, uri)?.name
+                    }
+                }.getOrNull()
             }
-        }.getOrNull()
-        hasPublicGrant = viewModel.backupManager.hasPublicTreePermission()
+            val granted = withContext(Dispatchers.IO) {
+                runCatching { viewModel.backupManager.hasPublicTreePermission() }.getOrDefault(false)
+            }
+            folderName = name
+            hasPublicGrant = granted
+            FolderGrant.name = name
+            FolderGrant.granted = granted
+        }
     }
 
     // Granting a folder only stores the destination; it never starts a backup.
@@ -86,6 +102,13 @@ fun ConsoleDataTab(
         } else {
             try {
                 viewModel.backupManager.persistTreePermission(uri)
+                val name = runCatching {
+                    DocumentFile.fromTreeUri(context, uri)?.name
+                }.getOrNull().orEmpty()
+                SettingsState.rememberBackupTree(context, uri.toString(), name)
+                savedTrees = SettingsState.backupTreeLocations(context)
+                currentTree = uri.toString()
+                viewModel.invalidateBackupCache()
                 SettingsState.setBackupLocation(context, "public")
                 location = "public"
                 refreshFolderName()
@@ -118,6 +141,16 @@ fun ConsoleDataTab(
     }
 
     val scroll = rememberScrollState()
+    // A second tap on the tab that is already open returns the page to the top.
+    val scrollRequest by TabScrollRequest.route.collectAsState()
+    LaunchedEffect(scrollRequest) {
+        if (scrollRequest == "data") {
+            // Consumed after the scroll: the request is this effect's key, so clearing it first
+            // would restart the effect and cancel the animation.
+            scroll.animateScrollTo(0)
+            TabScrollRequest.consume()
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -143,7 +176,7 @@ fun ConsoleDataTab(
             ListRow(
                 icon = Icons.Outlined.FolderOpen,
                 title = "文件管理",
-                onClick = { onNavigate("files") }
+                onClick = { onNavigate("files") },
             )
             ListRow(
                 icon = Icons.Outlined.Folder,
@@ -158,18 +191,24 @@ fun ConsoleDataTab(
             ListRow(
                 icon = Icons.Outlined.Archive,
                 title = "创建备份",
-                onClick = { onNavigate("backup_run") }
+                onClick = { onNavigate("backup_run") },
             )
             ListRow(
                 icon = Icons.Outlined.Unarchive,
-                title = "恢复备份",
-                onClick = { onNavigate("restore") }
+                title = "备份管理",
+                onClick = { onNavigate("restore") },
             )
+            // A schedule that runs on its own is not a step of the copy started by hand, and
+            // folding it into that page made it read as one.
             ListRow(
                 icon = Icons.Outlined.Schedule,
                 title = "自动备份",
-                subtitle = if (autoEnabled) "已开启，每 $interval 天保留 $maxKeep 份" else "已关闭",
-                onClick = { onNavigate("auto_backup") }
+                subtitle = if (autoEnabled) {
+                    "已开启，" + (if (interval == 1) "每天" else "每 $interval 天") + "保留 $maxKeep 份"
+                } else {
+                    "已关闭"
+                },
+                onClick = { onNavigate("auto_backup") },
             )
         }
 
@@ -181,124 +220,57 @@ fun ConsoleDataTab(
                 subtitle = totalUsed?.let {
                     "占用 ${FormatUtils.fileSize(it)}，可用 ${FormatUtils.fileSize(storageInfo?.freeSpace ?: 0L)}"
                 },
-                onClick = { onNavigate("storage") }
+                onClick = { onNavigate("storage") },
             )
             ListRow(
                 icon = Icons.Outlined.CleaningServices,
                 title = "清除缓存",
-                onClick = { onNavigate("cache") }
+                onClick = { onNavigate("cache") },
             )
         }
     }
 
     if (showFolderDialog) {
-        AlertDialog(
-            onDismissRequest = { showFolderDialog = false },
-            containerColor = MaterialTheme.colorScheme.surface,
-            shape = AppPanelShape,
+        // The same dialog the create screen opens: one list of granted folders, one shared
+        // removal, so the setting cannot drift between the two places that show it.
+        BackupLocationDialog(
             // Same name as the row that opens it.
-            title = { Text("已授权文件夹", style = MaterialTheme.typography.titleMedium) },
-            text = {
-                Column {
-                    // Same corner radius as the other pressable rows; the ripple follows the row.
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = AppDimens.rowSingle)
-                            .clip(RoundedCornerShape(AppRadius.sm))
-                            .rowPressable {
-                            if (hasPublicGrant) {
-                                SettingsState.setBackupLocation(context, "public")
-                                location = "public"
-                                showFolderDialog = false
-                            } else {
-                                showFolderDialog = false
-                                folderPicker.launch(null)
-                            }
-                        },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = location == "public",
-                            onClick = null
-                        )
-                        // Same gap the backup switch rows use: the radio's own box already
-                        // reserves space, but the label sat close enough to read as attached to it.
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(start = 16.dp, end = 8.dp)
-                        ) {
-                            Text(
-                                text = "公共目录",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            // The same gap a list row puts between its two lines. Stacked with
-                            // nothing between them the pair read as one three-line sentence.
-                            Spacer(modifier = Modifier.height(AppSpacing.xs))
-                            Text(
-                                text = if (folderName.isNullOrBlank()) "未选择文件夹" else folderName!!,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        // Always available, so the folder can be changed later
-                        // without switching modes first.
-                        TextButton(onClick = {
-                            showFolderDialog = false
-                            folderPicker.launch(null)
-                        }) {
-                            Text(
-                                text = if (hasPublicGrant) "更换" else "选择",
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(AppSpacing.xs))
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = AppDimens.rowSingle)
-                            .clip(RoundedCornerShape(AppRadius.sm))
-                            .rowPressable {
-                            SettingsState.setBackupLocation(context, "private")
-                            location = "private"
-                            showFolderDialog = false
-                        },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = location == "private",
-                            onClick = null
-                        )
-                        // Same gap the backup switch rows use: the radio's own box already
-                        // reserves space, but the label sat close enough to read as attached to it.
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(start = 16.dp, end = 8.dp)
-                        ) {
-                            Text(
-                                text = "应用私有目录",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Spacer(modifier = Modifier.height(AppSpacing.xs))
-                            Text(
-                                text = "仅本应用可访问，卸载应用会一并删除",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+            title = "已授权文件夹",
+            location = location,
+            savedTrees = savedTrees,
+            currentTree = currentTree,
+            onDismiss = { showFolderDialog = false },
+            onPrivate = {
+                SettingsState.setBackupLocation(context, "private")
+                location = "private"
+                showFolderDialog = false
+            },
+            onSelectTree = { uri ->
+                if (viewModel.backupManager.selectTree(uri)) {
+                    viewModel.invalidateBackupCache()
+                    location = "public"
+                    currentTree = uri
+                    showFolderDialog = false
+                    refreshFolderName()
+                } else {
+                    AppToast.show(context, "这个文件夹的授权已失效，请重新添加", Toast.LENGTH_LONG)
+                    SettingsState.forgetBackupTree(context, uri)
+                    savedTrees = SettingsState.backupTreeLocations(context)
                 }
             },
-            confirmButton = {
-                DialogDismissButton(text = "关闭", onClick = { showFolderDialog = false })
-            }
+            onRemoveTree = { uri ->
+                SettingsState.forgetBackupTree(context, uri)
+                savedTrees = SettingsState.backupTreeLocations(context)
+                if (location == "public" && uri == currentTree) {
+                    SettingsState.setBackupLocation(context, "private")
+                    location = "private"
+                    refreshFolderName()
+                }
+            },
+            onAddFolder = {
+                showFolderDialog = false
+                folderPicker.launch(null)
+            },
         )
     }
 }

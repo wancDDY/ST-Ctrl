@@ -1,5 +1,8 @@
 package com.tavern.app.console.pages
 
+import android.os.SystemClock
+import com.tavern.app.console.components.AppAlertDialog
+import com.tavern.app.console.components.holdShownPlaceholder
 import com.tavern.app.console.components.ExpandChevron
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -8,6 +11,8 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import com.tavern.app.console.theme.offsetSpring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +26,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -29,14 +35,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.ExpandLess
-import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.material.icons.outlined.Warning
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,10 +72,12 @@ import com.tavern.app.console.TrashEntry
 import com.tavern.app.console.components.ConfirmDialog
 import com.tavern.app.console.components.DialogConfirmButton
 import com.tavern.app.console.components.DialogDismissButton
+import com.tavern.app.console.components.InlineLoading
 import com.tavern.app.console.components.ListRow
+import com.tavern.app.console.components.SkeletonList
+import com.tavern.app.console.components.SoftActionButton
 import com.tavern.app.console.components.PageTopBar
 import com.tavern.app.console.components.SectionLabel
-import com.tavern.app.console.components.TaskTerminal
 import com.tavern.app.console.components.appTextFieldColors
 import com.tavern.app.console.components.AppSwitch
 import com.tavern.app.console.theme.AppAlpha
@@ -87,22 +92,20 @@ import com.tavern.app.console.theme.enterExpand
 import com.tavern.app.console.theme.exitShrink
 import com.tavern.app.util.AppToast
 import com.tavern.app.util.AssetExtractor
-import com.tavern.app.util.FormatUtils
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.util.UUID
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 
 
@@ -120,247 +123,16 @@ data class ExtensionInfo(
 
 /** Subdirectory of an extension root that holds the plugins the reader turned off; the core
  * lists only direct children, so a plugin parked here is not loaded. */
-private const val DISABLED_EXT_DIR = "_disabled"
+internal const val DISABLED_EXT_DIR = "_disabled"
 
-private fun formatTrashTime(at: Long): String =
-    SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(at))
+/** How long a finished install's report stays on the page before it clears itself. */
+private const val OUTCOME_AUTO_DISMISS_MS = 2_600L
 
-private fun formatTrashSize(bytes: Long): String = FormatUtils.fileSize(bytes)
+// A plugin archive that asks for more than this is treated as malformed (or a zip bomb) rather
+// than unpacked into the device's cache.
+private const val MAX_ARCHIVE_ENTRIES = 50_000
+private const val MAX_ARCHIVE_BYTES = 1_073_741_824L
 
-/** One plugin can leave two directories behind; the row says which one this copy came from. */
-private fun locationLabelOf(originalPath: String): String = when {
-    originalPath.contains("/third-party/_disabled/") -> "全局目录，已停用"
-    originalPath.contains("/third-party/") -> "全局目录"
-    originalPath.contains("/_disabled/") -> "用户目录，已停用"
-    else -> "用户目录"
-}
-
-private fun parseRepoName(url: String): String? {
-    val regex = Regex("github\\.com/([^/]+)/([^/]+?)(?:\\.git)?(?:/|\$)")
-    val match = regex.find(url)
-    return match?.let { "${it.groupValues[1]}/${it.groupValues[2]}" }
-}
-
-private fun hostOf(url: String): String? = try {
-    URL(url).host?.lowercase()
-} catch (_: Exception) {
-    null
-}
-
-/** Path of a repository page without the trailing `.git`, for hosts other than GitHub. */
-private fun repoPathOf(url: String): String? = try {
-    URL(url).path.trim('/').removeSuffix(".git")
-        .takeIf { it.isNotBlank() && it.contains('/') }
-} catch (_: Exception) {
-    null
-}
-
-private fun gitLabRepoPath(url: String): String? =
-    repoPathOf(url)?.takeIf {
-        hostOf(url)?.contains("gitlab") == true &&
-            !it.contains("/-/") &&
-            !it.endsWith(".zip", ignoreCase = true)
-    }
-
-private fun giteeRepoPath(url: String): String? =
-    // Gitee keeps project paths to owner/repo; anything deeper is a file or archive page.
-    repoPathOf(url)?.takeIf {
-        hostOf(url) == "gitee.com" &&
-            it.split('/').size == 2 &&
-            !it.endsWith(".zip", ignoreCase = true)
-    }
-
-/** Both GitLab and Gitee answer a project lookup with a `default_branch` field. */
-private fun fetchDefaultBranch(apiUrl: String): String? = try {
-    val conn = URL(apiUrl).openConnection() as HttpURLConnection
-    conn.setRequestProperty("User-Agent", "TavernApp")
-    conn.connectTimeout = 10_000
-    conn.readTimeout = 10_000
-    val body = conn.inputStream.bufferedReader().use { it.readText() }
-    conn.disconnect()
-    JSONObject(body).optString("default_branch", "").ifBlank { null }
-} catch (_: Exception) {
-    null
-}
-
-private fun encodedBranch(branch: String): String =
-    URLEncoder.encode(branch, "UTF-8").replace("+", "%20")
-
-private fun fetchGithubTag(repoName: String): String? {
-    val atomUrl = "https://github.com/$repoName/releases.atom"
-    val conn = URL(atomUrl).openConnection() as HttpURLConnection
-    conn.setRequestProperty("User-Agent", "TavernApp")
-    conn.connectTimeout = 10_000
-    conn.readTimeout = 10_000
-    val body = conn.inputStream.bufferedReader().use { it.readText() }
-    conn.disconnect()
-    return Regex("""<entry>.*?<title>(.*?)</title>""", RegexOption.DOT_MATCHES_ALL)
-        .find(body)?.groupValues?.get(1)?.trim()
-}
-
-private fun fetchGitLabTag(host: String, path: String): String? {
-    val project = URLEncoder.encode(path, "UTF-8")
-    val conn = URL("https://$host/api/v4/projects/$project/releases?per_page=1")
-        .openConnection() as HttpURLConnection
-    conn.setRequestProperty("User-Agent", "TavernApp")
-    conn.connectTimeout = 10_000
-    conn.readTimeout = 10_000
-    val body = conn.inputStream.bufferedReader().use { it.readText() }
-    conn.disconnect()
-    val releases = JSONArray(body)
-    if (releases.length() == 0) return null
-    return releases.getJSONObject(0).optString("tag_name", "").ifBlank { null }
-}
-
-private fun fetchGiteeTag(path: String): String? {
-    val conn = URL("https://gitee.com/api/v5/repos/$path/releases/latest")
-        .openConnection() as HttpURLConnection
-    conn.setRequestProperty("User-Agent", "TavernApp")
-    conn.connectTimeout = 10_000
-    conn.readTimeout = 10_000
-    val body = conn.inputStream.bufferedReader().use { it.readText() }
-    conn.disconnect()
-    return JSONObject(body).optString("tag_name", "").ifBlank { null }
-}
-
-private fun compareVersion(v1: String, v2: String): Int {
-    val clean1 = v1.trimStart('v', 'V').split("-").first()
-    val clean2 = v2.trimStart('v', 'V').split("-").first()
-    val parts1 = clean1.split(".").map { it.toIntOrNull() ?: 0 }
-    val parts2 = clean2.split(".").map { it.toIntOrNull() ?: 0 }
-    val maxLen = maxOf(parts1.size, parts2.size)
-    for (i in 0 until maxLen) {
-        val p1 = parts1.getOrElse(i) { 0 }
-        val p2 = parts2.getOrElse(i) { 0 }
-        if (p1 < p2) return -1
-        if (p1 > p2) return 1
-    }
-    return 0
-}
-
-private fun detectExtensionSource(dir: File): String {
-    // 1. Try package.json repository field
-    val pkgFile = File(dir, "package.json")
-    if (pkgFile.exists()) {
-        try {
-            val pkg = JSONObject(pkgFile.readText())
-            val repo = pkg.optJSONObject("repository")?.optString("url", "") ?: ""
-            if (repo.isNotBlank()) return repo
-            val homepage = pkg.optString("homepage", "")
-            if (homepage.isNotBlank()) return homepage
-        } catch (_: Exception) {}
-    }
-    // 2. Try .git/config for remote origin
-    val gitConfig = File(dir, ".git/config")
-    if (gitConfig.exists()) {
-        try {
-            val lines = gitConfig.readLines()
-            var inRemote = false
-            for (line in lines) {
-                if (line.trim() == "[remote \"origin\"]") { inRemote = true; continue }
-                if (inRemote && line.trim().startsWith("url = ")) {
-                    val url = line.substringAfter("url = ").trim()
-                    if (url.isNotBlank()) return url
-                }
-                if (inRemote && line.trim().startsWith("[")) break
-            }
-        } catch (_: Exception) {}
-    }
-    // 3. Try README for GitHub URL
-    val readme = dir.listFiles()?.find { it.name.equals("README.md", ignoreCase = true) }
-    if (readme != null) {
-        try {
-            val text = readme.readText()
-            val match = Regex("github\\.com/[\\w.-]+/[\\w.-]+").find(text)
-            if (match != null) return "https://${match.value}"
-        } catch (_: Exception) {}
-    }
-    return ""
-}
-
-private fun parseExtension(
-    dir: File,
-    enabled: Boolean,
-    location: ExtensionLocation = ExtensionLocation.GLOBAL,
-): ExtensionInfo? {
-    val manifestFile = File(dir, "manifest.json")
-    if (!manifestFile.isFile) return null
-    return try {
-        val json = JSONObject(manifestFile.readText())
-        var url = json.optString("github_url",
-            json.optString("repository", json.optString("homePage", "")))
-        if (url.isBlank()) url = detectExtensionSource(dir)
-        ExtensionInfo(
-            dirName = dir.name,
-            displayName = json.optString("display_name", dir.name),
-            description = json.optString("description", ""),
-            version = json.optString("version", "0.0.0"),
-            githubUrl = url,
-            enabled = enabled,
-            location = location
-        )
-    } catch (_: Exception) {
-        null
-    }
-}
-
-private fun loadExtensions(coreDir: File): List<ExtensionInfo> {
-    val found = mutableListOf<ExtensionInfo>()
-    for ((root, location) in listOf(
-        File(coreDir, "data/default-user/extensions") to ExtensionLocation.USER,
-        File(coreDir, "public/scripts/extensions/third-party") to ExtensionLocation.GLOBAL,
-    )) {
-        if (!root.isDirectory) continue
-        found += root.listFiles()
-            ?.filter { it.isDirectory && it.name != DISABLED_EXT_DIR }
-            ?.mapNotNull { parseExtension(it, true, location) }
-            ?: emptyList()
-        val disabledDir = File(root, DISABLED_EXT_DIR)
-        if (disabledDir.isDirectory) {
-            found += disabledDir.listFiles()
-                ?.filter { it.isDirectory }
-                ?.mapNotNull { parseExtension(it, false, location) }
-                ?: emptyList()
-        }
-    }
-
-    // Two roots can hold the same plugin. The user directory supplies the row's details, but the
-    // switch only reads as "off" when every copy is off: with one copy still in place the plugin
-    // is still loaded, and reporting it as stopped is the "it is off but still running" report.
-    return found
-        .groupBy { it.dirName }
-        .map { (_, rows) ->
-            val row = rows.firstOrNull { it.location == ExtensionLocation.USER } ?: rows.first()
-            row.copy(enabled = rows.any { it.enabled })
-        }
-        .sortedBy { it.displayName.lowercase() }
-}
-
-/**
- * Enables or disables a plugin by moving its directory between the extension root and a
- * `_disabled` subdirectory. The core lists the root's direct children on every request, so the
- * change is in effect the next time the page loads; the tavern's own settings are untouched,
- * which is what makes the switch survive a settings save.
- *
- * Every root the plugin lives in is moved: a name present in both is loaded from whichever copy
- * is still in place, so moving only the user directory left the global copy running and the row
- * read as disabled while the plugin loaded anyway.
- */
-internal fun toggleExtension(coreDir: File, dirName: String, enable: Boolean): Boolean {
-    var moved = false
-    for (root in listOf(
-        File(coreDir, "data/default-user/extensions"),
-        File(coreDir, "public/scripts/extensions/third-party"),
-    )) {
-        val disabledDir = File(root, DISABLED_EXT_DIR)
-        val src = if (enable) File(disabledDir, dirName) else File(root, dirName)
-        val dst = if (enable) File(root, dirName) else File(disabledDir, dirName)
-        if (!src.isDirectory || dst.exists()) continue
-        if (!enable && !disabledDir.exists() && !disabledDir.mkdirs()) continue
-        if (src.renameTo(dst)) moved = true
-    }
-    return moved
-}
 
 private suspend fun checkExtensionUpdate(ext: ExtensionInfo): Pair<String?, String> =
     withContext(Dispatchers.IO) {
@@ -392,19 +164,6 @@ private suspend fun checkExtensionUpdate(ext: ExtensionInfo): Pair<String?, Stri
     }
 
 /**
- * Installs a third-party extension from a repository page or a direct zip URL.
- *
- * Steps:
- * 1. Resolve the archive URL: GitHub release/main, GitLab or Gitee default branch, or the
- *    user's own zip link on any host
- * 2. Download the zip archive
- * 3. Extract zip to a temp directory
- * 4. Move contents to the third-party extensions directory
- * 5. Write/update manifest.json with the source URL
- *
- * Cleanup of temp files is handled in finally blocks.
- */
-/**
  * The extension root inside an extracted archive: the shallowest directory holding a
  * manifest.json, which is what the tavern itself looks for. Archives differ in how they
  * nest — a GitHub zipball has one root folder, a direct zip may have none — so the search
@@ -426,6 +185,19 @@ private fun findExtensionManifest(root: File, maxDepth: Int = 3): File? {
     return null
 }
 
+/**
+ * Installs a third-party extension from a repository page or a direct zip URL.
+ *
+ * Steps:
+ * 1. Resolve the archive URL: GitHub release/main, GitLab or Gitee default branch, or the
+ *    user's own zip link on any host
+ * 2. Download the zip archive
+ * 3. Extract zip to a temp directory
+ * 4. Move contents to the third-party extensions directory
+ * 5. Write/update manifest.json with the source URL
+ *
+ * Cleanup of temp files is handled in finally blocks.
+ */
 internal suspend fun installExtension(
     ctx: Context,
     url: String,
@@ -475,6 +247,8 @@ internal suspend fun installExtension(
             atomConn.disconnect()
             rawTag = Regex("""<entry>.*?<title>(.*?)</title>""", RegexOption.DOT_MATCHES_ALL)
                 .find(body)?.groupValues?.get(1)?.trim() ?: ""
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {}
 
         // Use codeload.github.com — case-sensitive, matches SillyTavern's git clone behavior
@@ -516,16 +290,16 @@ internal suspend fun installExtension(
         )
     }
 
-    val targetDir = File(coreDir, "public/scripts/extensions/third-party/$repoShortName")
+    val targetDir = extensionDirFor(coreDir, repoShortName)
+        ?: return@withContext Result.failure(Exception("插件文件夹名不可用：$repoShortName"))
     var tmpZip: File? = null
     var tmpExtract: File? = null
-    // Whether this run has already removed what was installed there. The directory existing is
-    // normal on an update, so only a run that got as far as removing it may delete it again.
-    var targetReplaced = false
+    var stagedDir: File? = null
+    var replacedDir: File? = null
 
     try {
         // Download or copy zip
-        tmpZip = File(ctx.cacheDir, "ext-${System.currentTimeMillis()}.zip")
+        tmpZip = File(ctx.cacheDir, "ext-${UUID.randomUUID()}.zip")
         onProgress(
             ExtensionInstall.Step(
                 "正在准备下载…",
@@ -588,12 +362,15 @@ internal suspend fun installExtension(
                                         lastAt = now
                                         lastBytes = copied
                                         val measured = total > 0L
+                                        // The terminal already prints the byte count on its
+                                        // own line; the phase says only what step this is, so
+                                        // an unmeasured transfer does not show its size twice.
                                         onProgress(
                                             ExtensionInstall.Step(
                                                 phase = if (measured) {
                                                     "正在下载 ${copied * 100 / total}%"
                                                 } else {
-                                                    "正在下载 ${FormatUtils.fileSize(copied)}"
+                                                    "正在下载…"
                                                 },
                                                 fraction = if (measured) {
                                                     (copied.toFloat() / total).coerceIn(0f, 1f)
@@ -609,15 +386,18 @@ internal suspend fun installExtension(
                             }
                         }
                         conn.disconnect()
+                        // The bytes stay on the terminal's own meta line; a log line naming
+                        // them again printed the same size twice in one panel.
                         onProgress(
                             ExtensionInstall.Step(
                                 "下载完成，正在解压…",
                                 downloaded = tmpZip.length(),
                                 total = total,
-                                log = "已下载 ${FormatUtils.fileSize(tmpZip.length())}"
                             )
                         )
                         return true
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         lastErr = e.message?.take(60) ?: "network error"
                         if (retry == 2) return false
@@ -650,23 +430,42 @@ internal suspend fun installExtension(
         }
 
         // 3. Extract zip to temp directory
-        tmpExtract = File(ctx.cacheDir, "ext-tmp-${System.currentTimeMillis()}")
+        tmpExtract = File(ctx.cacheDir, "ext-tmp-${UUID.randomUUID()}")
         tmpExtract.mkdirs()
         onProgress(ExtensionInstall.Step("正在解压…"))
 
+        val extractRoot = tmpExtract.canonicalFile.toPath()
         var unpackedCount = 0
+        var unpackedBytes = 0L
         java.io.FileInputStream(tmpZip).use { fis ->
             ZipInputStream(fis).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
+                    coroutineContext.ensureActive()
+                    if (unpackedCount >= MAX_ARCHIVE_ENTRIES) {
+                        return@withContext Result.failure(
+                            Exception("压缩包条目超过 $MAX_ARCHIVE_ENTRIES 个，已停止安装")
+                        )
+                    }
                     val normalizedName = entry.name.replace('\\', '/')
                     val entryFile = File(tmpExtract, normalizedName)
+                    if (!entryFile.canonicalFile.toPath().startsWith(extractRoot)) {
+                        return@withContext Result.failure(
+                            Exception("压缩包内含有不安全的路径：${entry.name}")
+                        )
+                    }
                     if (entry.isDirectory) {
                         entryFile.mkdirs()
                     } else {
                         entryFile.parentFile?.mkdirs()
                         FileOutputStream(entryFile).use { fos ->
                             zis.copyTo(fos, bufferSize = 64 * 1024)
+                        }
+                        unpackedBytes += entryFile.length()
+                        if (unpackedBytes > MAX_ARCHIVE_BYTES) {
+                            return@withContext Result.failure(
+                                Exception("压缩包解压后超过大小上限，已停止安装")
+                            )
                         }
                     }
                     unpackedCount++
@@ -714,16 +513,20 @@ internal suspend fun installExtension(
         )
 
         val sourceDir = manifestFile.parentFile ?: tmpExtract
-        if (targetDir.exists()) {
-            targetDir.deleteRecursively()
+        val parentDir = targetDir.parentFile
+            ?: return@withContext Result.failure(Exception("插件目录不存在：$repoShortName"))
+        if (!parentDir.mkdirs() && !parentDir.isDirectory) {
+            return@withContext Result.failure(Exception("无法创建插件目录"))
         }
-        targetReplaced = true
-        targetDir.parentFile?.mkdirs()
-        sourceDir.copyRecursively(targetDir, overwrite = true)
+        // Finish the whole copy and its manifest edit in a staging directory before touching the
+        // installed one, so a failure here leaves the previous version in place.
+        val staged = File(ctx.cacheDir, "ext-stage-${UUID.randomUUID()}")
+        stagedDir = staged
+        sourceDir.copyRecursively(staged, overwrite = true)
         onProgress(ExtensionInstall.Step("正在写入…", log = "写入 third-party/$repoShortName"))
 
         // 5. Keep the download address, next to the manifest the archive brought.
-        File(targetDir, "manifest.json").let { file ->
+        File(staged, "manifest.json").let { file ->
             try {
                 val written = JSONObject(file.readText())
                 written.put("github_url", url)
@@ -732,23 +535,43 @@ internal suspend fun installExtension(
             }
         }
 
+        coroutineContext.ensureActive()
+        val backupDir = File(ctx.cacheDir, "ext-old-${UUID.randomUUID()}")
+        replacedDir = backupDir
+        val movedOld = if (targetDir.exists()) {
+            backupDir.deleteRecursively()
+            if (!targetDir.renameTo(backupDir)) {
+                return@withContext Result.failure(Exception("无法替换已有插件目录：$repoShortName"))
+            }
+            true
+        } else false
+        val placed = runCatching {
+            staged.renameTo(targetDir) || run {
+                staged.copyRecursively(targetDir, overwrite = true)
+                true
+            }
+        }.getOrDefault(false)
+        if (!placed) {
+            try { targetDir.deleteRecursively() } catch (_: Exception) {}
+            if (movedOld) backupDir.renameTo(targetDir)
+            return@withContext Result.failure(Exception("写入插件目录失败：$repoShortName"))
+        }
+        if (movedOld) backupDir.deleteRecursively()
+        staged.deleteRecursively()
+
         onProgress(ExtensionInstall.Step("安装完成", 1f))
         Result.success(if (version != null) "$displayName v$version" else displayName)
-    } catch (e: kotlinx.coroutines.CancellationException) {
-        // A cancelled run is not a failed one: it must not be reported as a failure, and it must
-        // not run the cleanup below, which would take the installed extension down with it.
+    } catch (e: CancellationException) {
+        // A cancelled run is not a failed one: it must not be reported as a failure.
         throw e
     } catch (e: Exception) {
-        // Clean up a partial install, but only one this run created: a download that fails while
-        // updating would otherwise delete the extension the reader is updating.
-        if (targetReplaced && targetDir.exists()) {
-            try { targetDir.deleteRecursively() } catch (_: Exception) {}
-        }
-        Result.failure(Exception("安装失败：${e.message}"))
+        Result.failure(Exception(e.message?.takeIf { it.isNotBlank() } ?: "未知错误"))
     } finally {
-        // Always clean up temp files
+        // Always clean up temp files and any directory left behind by an interrupted swap.
         tmpZip?.let { try { it.delete() } catch (_: Exception) {} }
         tmpExtract?.let { try { it.deleteRecursively() } catch (_: Exception) {} }
+        stagedDir?.let { try { it.deleteRecursively() } catch (_: Exception) {} }
+        replacedDir?.let { try { it.deleteRecursively() } catch (_: Exception) {} }
     }
 }
 
@@ -763,6 +586,7 @@ fun ExtensionsScreen(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val coreDir = remember { AssetExtractor.getCoreDir(ctx) }
+    val motion = LocalFluentMotion.current
 
     var extensions by remember { mutableStateOf<List<ExtensionInfo>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
@@ -783,7 +607,9 @@ fun ExtensionsScreen(
 
     LaunchedEffect(Unit) {
         isLoading = true
+        val startedAt = SystemClock.elapsedRealtime()
         extensions = withContext(Dispatchers.IO) { loadExtensions(coreDir) }
+        holdShownPlaceholder(SystemClock.elapsedRealtime() - startedAt)
         isLoading = false
     }
 
@@ -826,21 +652,23 @@ fun ExtensionsScreen(
         }
     }
 
-    // The install itself lives in ExtensionInstall so it survives leaving this page; the
-    // screen only reports it. Nothing here may own the job: a composition scope dies with
-    // the page, which silently cancelled a download the dialog had just called background.
-    val installProgress by ExtensionInstall.progress.collectAsState()
-    val installLog by ExtensionInstall.log.collectAsState()
-    val installResult by ExtensionInstall.result.collectAsState()
-    val isInstalling = installProgress != null
-    // Re-entry guard: prevents double-tapping Update from running two
-    // installs of the same extension concurrently. It reads the process-level job rather than a
-    // page flag, because an update started here keeps running after the page is gone and the page
-    // is then in no position to remember it.
-    val isUpdating = ExtensionInstall.isRunning
+    // The installs themselves live in ExtensionInstall so they survive leaving this page; the
+    // page states each running one by name and nothing more. Nothing here may own the job: a
+    // composition scope dies with the page, which silently cancelled a download the dialog had
+    // just called background.
+    val installTasks by ExtensionInstall.tasks.collectAsState()
+    val installResults by ExtensionInstall.results.collectAsState()
     // An update reports the versions it moved between; a fresh install has nothing to compare.
-    val updateOutcome = (installResult as? ExtensionInstall.Result.Done)
-        ?.takeIf { it.updateFrom != null }
+    val updateOutcome = installResults.filterIsInstance<ExtensionInstall.Result.Done>()
+        .lastOrNull { it.updateFrom != null }
+    // The task the open dialog started, so its confirm button can still call that run off while
+    // another plugin installs beside it.
+    var dialogTaskId by remember { mutableStateOf<String?>(null) }
+    val doneCount = installResults.count { it is ExtensionInstall.Result.Done }
+    // The list has to pick up whatever landed, and it may have landed after the reader left.
+    LaunchedEffect(doneCount) {
+        if (doneCount > 0) refreshExtensions()
+    }
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -851,49 +679,34 @@ fun ExtensionsScreen(
         showInstallDialog = false
         installUrl = ""
         installError = null
+        dialogTaskId = null
     }
 
-    fun startInstall(url: String) {
+    // The status line, the toast and the result all name the extension: a second run beside this
+    // one is a separate task, and "installing" alone would not say which one started.
+    fun startInstall(url: String): String? {
         installError = null
-        ExtensionInstall.start(ctx, url, coreDir, parseRepoName(url)?.substringAfter("/") ?: url)
-    }
-
-    // The list and the tavern page both need to know the moment an install lands, which can
-    // happen long after the user left this page.
-    LaunchedEffect(installResult) {
-        when (val outcome = installResult) {
-            is ExtensionInstall.Result.Done -> {
-                refreshExtensions()
-                AppToast.show(
-                    ctx,
-                    if (outcome.updateFrom != null) {
-                        "已更新 ${outcome.name}，核心页面已刷新"
-                    } else {
-                        "已安装 ${outcome.name}，核心页面已刷新"
-                    },
-                    Toast.LENGTH_SHORT
-                )
-            }
-            is ExtensionInstall.Result.Failed ->
-                AppToast.show(ctx, "安装失败：${outcome.message}", Toast.LENGTH_LONG)
-            else -> Unit
+        val id = ExtensionInstall.start(ctx, url, coreDir, extensionDisplayName(url))
+        if (id == null) {
+            AppToast.show(ctx, "这个插件已在安装或更新中，稍候再试", Toast.LENGTH_SHORT)
         }
+        return id
     }
 
-    fun requestInstall(url: String) {
+    fun requestInstall(url: String): String? {
         // For GitHub URLs, check for existing extension first
         val repoName = parseRepoName(url)
         if (repoName != null) {
             val repoShortName = repoName.substringAfter("/")
-            val targetDir = File(coreDir, "public/scripts/extensions/third-party/$repoShortName")
-            if (targetDir.exists()) {
+            val targetDir = extensionDirFor(coreDir, repoShortName)
+            if (targetDir != null && targetDir.exists()) {
                 pendingOverwriteUrl = url
                 pendingOverwriteName = repoShortName
-                return
+                return null
             }
         }
         // GitHub or direct zip URL — both supported
-        startInstall(url)
+        return startInstall(url)
     }
 
     val accentColor = LocalAppColors.current.accent
@@ -930,7 +743,22 @@ fun ExtensionsScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.height(AppSpacing.md))
+            // One line per run, by name, heading the list instead of trailing under it: a run
+            // sent to the background is the first thing the page is doing, and a line at the
+            // foot sat under the floating button and past the plugins it was writing. The steps
+            // and bytes belong to the task centre. Hidden while the install sheet is open: the
+            // sheet lists the same runs, and repeating them behind it put two cancel actions on
+            // one screen for the same download.
+            if (!showInstallDialog && installTasks.isNotEmpty()) {
+                Spacer(Modifier.height(AppSpacing.sm))
+                installTasks.forEach { task ->
+                    ExtensionTaskStatusRow(
+                        task = task,
+                        onCancel = { ExtensionInstall.cancel(task.id) },
+                        modifier = Modifier.padding(horizontal = AppSpacing.lg),
+                    )
+                }
+            }
 
             // Removal is undoable, so the undo has to be somewhere the reader will look: without
             // this, a directory moved aside was invisible and the plugin simply seemed to vanish.
@@ -948,12 +776,8 @@ fun ExtensionsScreen(
                             subtitle = "${trash.size} 个已移除的插件",
                             onClick = { trashExpanded = !trashExpanded },
                             trailing = {
-                                Icon(
-                                    imageVector = if (trashExpanded) {
-                                        Icons.Outlined.ExpandLess
-                                    } else {
-                                        Icons.Outlined.ExpandMore
-                                    },
+                                ExpandChevron(
+                                    expanded = trashExpanded,
                                     contentDescription = if (trashExpanded) "收起" else "展开",
                                     tint = MaterialTheme.colorScheme.onSurface
                                         .copy(alpha = AppAlpha.disabled),
@@ -961,7 +785,12 @@ fun ExtensionsScreen(
                                 )
                             },
                         )
-                        if (trashExpanded) {
+                        AnimatedVisibility(
+                            visible = trashExpanded,
+                            enter = motion.enterExpand(),
+                            exit = motion.exitShrink(),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
                             for (entry in trash) {
                                 Row(
                                     modifier = Modifier
@@ -986,80 +815,121 @@ fun ExtensionsScreen(
                                     )
                                 }
                             }
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(end = AppSpacing.sm),
-                                horizontalArrangement = Arrangement.End,
-                            ) {
-                                DialogConfirmButton(
-                                    text = "清空",
-                                    color = errorColor,
-                                    onClick = { clearingTrash = true },
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(end = AppSpacing.sm),
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    DialogConfirmButton(
+                                        text = "清空",
+                                        color = errorColor,
+                                        onClick = { clearingTrash = true },
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
-
-            if (installResult != null && installResult !is ExtensionInstall.Result.Cancelled &&
-                updateOutcome == null
-            ) {
-                val outcome = installResult!!
-                val failed = outcome is ExtensionInstall.Result.Failed
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = AppCardShape
-                ) {
-                    Row(
-                        modifier = Modifier.padding(AppSpacing.md),
-                        verticalAlignment = Alignment.CenterVertically
+            // Every ending reports itself in its own row, clears after a short read and takes
+            // only itself out: two installs that land together are two rows, and the second
+            // neither waits behind the first nor shoves it out early. The update that shows its
+            // own sheet is left out here; its flow is the sheet.
+            val listedOutcomes = installResults.filter {
+                it !is ExtensionInstall.Result.Cancelled && it.taskId != updateOutcome?.taskId
+            }
+            listedOutcomes.forEach { outcome ->
+                // The key is the run's own id: clearing the older row leaves the younger one
+                // holding its own timer instead of the next row in line inheriting a new one.
+                key(outcome.taskId) {
+                    val failed = outcome is ExtensionInstall.Result.Failed
+                    Spacer(modifier = Modifier.height(AppSpacing.sm))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.lg),
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = AppCardShape
                     ) {
                         Text(
                             when (outcome) {
-                                is ExtensionInstall.Result.Done -> "已安装 ${outcome.name}"
-                                is ExtensionInstall.Result.Failed -> "安装失败：${outcome.message}"
+                                is ExtensionInstall.Result.Done ->
+                                    (if (outcome.updateFrom != null) "已更新 " else "已安装 ") + outcome.name
+                                is ExtensionInstall.Result.Failed ->
+                                    (if (outcome.update) "更新失败：" else "安装失败：") + outcome.message
                                 else -> ""
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (failed) errorColor else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.padding(AppSpacing.md)
                         )
-                        TextButton(onClick = { ExtensionInstall.dismissResult() }) {
-                            Text("知道了", color = accentColor, style = MaterialTheme.typography.bodySmall)
-                        }
+                    }
+                    LaunchedEffect(outcome.taskId) {
+                        delay(OUTCOME_AUTO_DISMISS_MS)
+                        ExtensionInstall.dismissResult(outcome.taskId)
                     }
                 }
+            }
+
+            // A run heading the list sits over the rows it heads: the list's own top padding is
+            // the whole gap under it, on the same tight beat as its rows. A card above the list
+            // is a block of its own and keeps a small gap; with nothing above it the list keeps
+            // the taller gap this page has under its heading.
+            if (installTasks.isEmpty() && trash.isEmpty() && listedOutcomes.isEmpty()) {
+                Spacer(modifier = Modifier.height(AppSpacing.md))
+                Spacer(modifier = Modifier.height(AppSpacing.xl))
+            } else if (trash.isNotEmpty() || listedOutcomes.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(AppSpacing.sm))
             }
 
             // Content area
             when {
-                isLoading -> {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(32.dp),
-                            strokeWidth = 3.dp,
-                            color = accentColor
-                        )
-                    }
-                }
+                // The list that follows is rows, so the wait holds rows: a single ring in the
+                // middle of the page says nothing about what is coming, and the page then grows
+                // from one line to a full screen in one step.
+                // A plugin row leads with a 22dp glyph and a two-line description, not the
+                // 44dp cover of a card list.
+                isLoading -> SkeletonList(
+                    modifier = Modifier.fillMaxWidth(),
+                    rows = 6,
+                    leadingSize = AppDimens.iconInline,
+                )
 
                 extensions.isEmpty() -> {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
-                        contentAlignment = Alignment.Center
+                    // An empty list still has a first step. The button sits with the
+                    // explanation instead of being the only way out in the corner.
+                    Column(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
+                        Icon(
+                            Icons.Outlined.Extension,
+                            contentDescription = null,
+                            tint = mutedColor,
+                            modifier = Modifier.size(AppDimens.iconLg)
+                        )
+                        Spacer(modifier = Modifier.height(AppSpacing.md))
                         Text(
                             "未检测到已安装的插件",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(AppSpacing.xs))
+                        Text(
+                            "从代码仓库地址或本地压缩包安装。",
+                            style = MaterialTheme.typography.bodySmall,
                             color = mutedColor,
-                            style = MaterialTheme.typography.bodyLarge,
                             modifier = Modifier.padding(horizontal = AppSpacing.lg)
+                        )
+                        Spacer(modifier = Modifier.height(AppSpacing.lg))
+                        SoftActionButton(
+                            text = "安装插件",
+                            onClick = {
+                                installUrl = ""
+                                installError = null
+                                dialogTaskId = null
+                                showInstallDialog = true
+                            },
+                            modifier = Modifier.widthIn(max = 200.dp)
                         )
                     }
                 }
@@ -1075,7 +945,16 @@ fun ExtensionsScreen(
                             ExtensionEntry(
                                 ext = ext,
                                 isExpanded = ext.dirName in expandedDirs,
-                                modifier = Modifier.animateItem(),
+                                // Explicit spec: the default is a 400-stiffness spring, which
+                                // keeps a removed row on screen after the list has already closed
+                                // the gap it left. The tier is the expand one, so a row moved by an
+                                // expansion above it travels on the same beat as the block that
+                                // pushed it.
+                                modifier = Modifier.animateItem(
+                                    placementSpec = motion.offsetSpring(motion.expand),
+                                    fadeInSpec = tween(motion.quickMs, easing = motion.easingOut),
+                                    fadeOutSpec = tween(motion.quickMs, easing = motion.easingOut),
+                                ),
                                 isChecking = checkingUpdateDir == ext.dirName,
                                 accentColor = accentColor,
                                 errorColor = errorColor,
@@ -1088,8 +967,10 @@ fun ExtensionsScreen(
                                 },
                                 onDelete = { deleteTarget = ext },
                                 onCheckUpdate = {
-                                    if (isUpdating) {
-                                        AppToast.show(ctx, "有插件正在更新中，请稍候…", Toast.LENGTH_SHORT)
+                                    // Only this plugin being written blocks its own check: another
+                                    // extension's update has nothing to do with this one.
+                                    if (installTasks.any { it.name == ext.displayName }) {
+                                        AppToast.show(ctx, "该插件正在更新中，请稍候…", Toast.LENGTH_SHORT)
                                     } else {
                                         checkingUpdateDir = ext.dirName
                                         scope.launch {
@@ -1133,37 +1014,17 @@ fun ExtensionsScreen(
                     }
                 }
             }
-
-            // Pinned to the bottom of the page rather than sitting in the list's flow, and
-            // outside the dialog: the reader who sent the install to the background, or came
-            // back to this page later, still needs to see what it is doing, how far along it is,
-            // and that it can still be called off.
-            installProgress?.let { running ->
-                Spacer(modifier = Modifier.height(AppSpacing.sm))
-                TaskTerminal(
-                    command = running.command,
-                    lines = installLog,
-                    status = running.phase,
-                    startedAt = running.startedAt,
-                    running = true,
-                    fraction = running.fraction,
-                    downloaded = running.downloaded,
-                    total = running.total,
-                    cancelLabel = if (running.updateFrom != null) "取消更新" else "取消安装",
-                    onCancel = { ExtensionInstall.cancel() },
-                    hint = "可以离开本页：安装会在后台继续进行。"
-                )
-            }
         }
 
         // The install action is one floating button in every layout: the top bar no longer
         // carries a second add button, and the list pads its bottom so the button cannot cover
         // the last row.
-        if (!isInstalling && !showInstallDialog && pendingOverwriteUrl == null) {
+        if (!showInstallDialog && pendingOverwriteUrl == null && extensions.isNotEmpty()) {
             FloatingActionButton(
                 onClick = {
                     installUrl = ""
                     installError = null
+                    dialogTaskId = null
                     showInstallDialog = true
                 },
                 modifier = Modifier.align(Alignment.BottomEnd).padding(AppSpacing.xl),
@@ -1175,8 +1036,12 @@ fun ExtensionsScreen(
     }
 
     if (showInstallDialog) {
-        AlertDialog(
-            onDismissRequest = { if (!isInstalling) dismissInstallDialog() },
+        AppAlertDialog(
+            // While anything runs, a tap outside puts the sheet away the way the background
+            // button does: the installs keep reporting, and this sheet is not the process.
+            onDismissRequest = {
+                if (installTasks.isEmpty()) dismissInstallDialog() else showInstallDialog = false
+            },
             containerColor = MaterialTheme.colorScheme.surface,
             titleContentColor = MaterialTheme.colorScheme.onSurface,
             textContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = AppAlpha.onSurfaceSecondary),
@@ -1198,6 +1063,24 @@ fun ExtensionsScreen(
             },
             text = {
                 Column {
+                    // The runs already going are stated at the top, above the address field:
+                    // this sheet opens to start another plugin beside them, and a status line
+                    // under the input read as a report on the address being typed.
+                    if (installTasks.isNotEmpty()) {
+                        installTasks.forEach { task ->
+                            ExtensionTaskStatusRow(
+                                task = task,
+                                // The sheet's primary action is this run's cancel; the row keeps
+                                // the status only so the dialog does not offer it twice.
+                                onCancel = if (task.id == dialogTaskId) {
+                                    null
+                                } else {
+                                    { ExtensionInstall.cancel(task.id) }
+                                },
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                    }
                     Row(verticalAlignment = Alignment.Bottom) {
                         OutlinedTextField(
                             value = installUrl,
@@ -1209,10 +1092,9 @@ fun ExtensionsScreen(
                             placeholder = { Text("代码仓库地址，或 zip 直链") },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
-                            enabled = !isInstalling,
                             colors = appTextFieldColors(),
                         )
-                        if (!isInstalling && installUrl.isNotEmpty()) {
+                        if (installUrl.isNotEmpty()) {
                             TextButton(
                                 onClick = { installUrl = ""; installError = null },
                                 modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
@@ -1222,35 +1104,22 @@ fun ExtensionsScreen(
                         }
                     }
 
-                    if (installProgress != null) {
-                        val running = installProgress!!
-                        Spacer(modifier = Modifier.height(12.dp))
-                        // No action of its own here: this dialog's own button is the cancel, and
-                        // two controls doing the same thing in one sheet read as two different
-                        // outcomes.
-                        TaskTerminal(
-                            command = running.command,
-                            lines = installLog,
-                            status = running.phase,
-                            startedAt = running.startedAt,
-                            running = true,
-                            fraction = running.fraction,
-                            downloaded = running.downloaded,
-                            total = running.total,
-                            hint = "可以关闭本窗口，安装会在后台继续进行；取消安装的操作在页面底部。",
-                            maxLines = 5
-                        )
-                    }
-
                     // The outcome belongs in the dialog too: the reader just pressed the
                     // confirm button and is looking here, not at the banner behind it.
-                    val inlineOutcome = installResult?.takeIf { it !is ExtensionInstall.Result.Cancelled }
+                    // Only the run this sheet started reports inside it, and only once it has
+                    // one: with no task of its own (a freshly opened sheet) every earlier
+                    // ending stays on the page behind, where its banner still stands.
+                    val inlineOutcome = installResults.lastOrNull {
+                        it !is ExtensionInstall.Result.Cancelled &&
+                            dialogTaskId != null && it.taskId == dialogTaskId
+                    }
                     if (installError != null || inlineOutcome != null) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             installError ?: when (inlineOutcome) {
                                 is ExtensionInstall.Result.Done -> "安装完成：${inlineOutcome.name}"
-                                is ExtensionInstall.Result.Failed -> "安装失败：${inlineOutcome.message}"
+                                is ExtensionInstall.Result.Failed ->
+                                    (if (inlineOutcome.update) "更新失败：" else "安装失败：") + inlineOutcome.message
                                 else -> ""
                             },
                             color = if (inlineOutcome is ExtensionInstall.Result.Failed) errorColor else accentColor,
@@ -1262,12 +1131,12 @@ fun ExtensionsScreen(
                     // Import local zip
                     TextButton(
                         onClick = {
-                            if (!isInstalling) {
-                                dismissInstallDialog()
-                                importLauncher.launch(arrayOf("application/zip", "*/*"))
-                            }
+                            dismissInstallDialog()
+                            importLauncher.launch(arrayOf("application/zip", "*/*"))
                         },
-                        enabled = !isInstalling
+                        // The sheet's text column owns the inset; a button's own start padding
+                        // pushed the icon right of the address field and warning below it.
+                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = AppSpacing.xs),
                     ) {
                         Icon(Icons.Outlined.Upload, null, tint = accentColor, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
@@ -1291,25 +1160,36 @@ fun ExtensionsScreen(
                 }
             },
             confirmButton = {
-                // One button, two jobs in sequence: it starts the install, and while that install
-                // runs it is the way out of it. The label says which one is in front of the
-                // reader — the sheet has no room to explain a control that means "stop" but does
-                // not pause.
+                // The button stands for the run this sheet started, and nothing else: while that
+                // run is still going it is its cancel, and while another plugin installs beside
+                // it the field still takes a new address and this button still starts it.
+                val dialogTask = installTasks.firstOrNull { it.id == dialogTaskId }
                 DialogConfirmButton(
-                    text = if (isInstalling) "取消安装" else "安装",
-                    onClick = { if (isInstalling) ExtensionInstall.cancel() else requestInstall(installUrl) },
-                    enabled = if (isInstalling) true else installUrl.isNotBlank(),
+                    text = dialogTask?.cancelLabel ?: "安装",
+                    onClick = {
+                        if (dialogTask != null) {
+                            ExtensionInstall.cancel(dialogTask.id)
+                        } else {
+                            dialogTaskId = requestInstall(installUrl)
+                        }
+                    },
+                    enabled = dialogTask != null || installUrl.isNotBlank(),
                     color = accentColor
                 )
             },
             dismissButton = {
-                // Closing the dialog while a download runs only hides the report: the
-                // install keeps going and reports through a toast. Blocking the whole
-                // sheet left the cancel button as the only reachable control for the
-                // minutes a slow download takes.
+                // Closing the dialog while a download runs only hides the sheet: the installs
+                // keep going and report by name. Blocking the sheet left cancel as the only
+                // reachable control for the minutes a slow download takes.
                 DialogDismissButton(
-                    text = if (isInstalling) "后台安装" else "关闭",
-                    onClick = { if (isInstalling) showInstallDialog = false else dismissInstallDialog() },
+                    text = if (installTasks.isNotEmpty()) "后台安装" else "关闭",
+                    onClick = {
+                        if (installTasks.isNotEmpty()) {
+                            showInstallDialog = false
+                        } else {
+                            dismissInstallDialog()
+                        }
+                    },
                     enabled = true
                 )
             }
@@ -1326,7 +1206,7 @@ fun ExtensionsScreen(
                 val url = pendingOverwriteUrl!!
                 pendingOverwriteUrl = null
                 pendingOverwriteName = null
-                startInstall(url)
+                dialogTaskId = startInstall(url)
             },
             onDismiss = {
                 pendingOverwriteUrl = null
@@ -1340,6 +1220,7 @@ fun ExtensionsScreen(
             title = "清空回收站",
             message = "回收站里的 ${trash.size} 个插件会被彻底删除，之后无法恢复。",
             confirmText = "清空",
+            destructive = true,
             dismissText = "取消",
             onConfirm = { clearTrash() },
             onDismiss = { clearingTrash = false }
@@ -1377,16 +1258,18 @@ fun ExtensionsScreen(
 
     if (updateTarget != null && updateVersion != null) {
         ConfirmDialog(
-            title = "检查更新",
+            // The dialog asks whether to update; a title naming the check made the confirm
+            // button read as the answer to a different question.
+            title = "更新插件",
             message = "发现新版本 v$updateVersion（当前：v${updateTarget!!.version}），是否更新？",
             confirmText = "更新",
             dismissText = "取消",
             onConfirm = {
-                if (isUpdating) {
+                val target = updateTarget!!
+                if (installTasks.any { it.name == target.displayName }) {
                     AppToast.show(ctx, "该插件正在更新中，请稍候…", Toast.LENGTH_SHORT)
                     return@ConfirmDialog
                 }
-                val target = updateTarget!!
                 val oldVer = target.version
                 val newVer = updateVersion!!
                 updateTarget = null
@@ -1395,7 +1278,7 @@ fun ExtensionsScreen(
                 // Through ExtensionInstall rather than the page's own scope: it is the same
                 // download and the same unpack as an install, and running it here meant leaving
                 // the page cancelled an update without a word.
-                ExtensionInstall.start(
+                val started = ExtensionInstall.start(
                     ctx,
                     target.githubUrl,
                     coreDir,
@@ -1403,6 +1286,9 @@ fun ExtensionsScreen(
                     updateFrom = oldVer,
                     updateTo = newVer,
                 )
+                if (started == null) {
+                    AppToast.show(ctx, "该插件正在更新中，请稍候…", Toast.LENGTH_SHORT)
+                }
             },
             onDismiss = {
                 updateTarget = null
@@ -1412,8 +1298,8 @@ fun ExtensionsScreen(
     }
 
     if (updateOutcome != null) {
-        AlertDialog(
-            onDismissRequest = { ExtensionInstall.dismissResult() },
+        AppAlertDialog(
+            onDismissRequest = { ExtensionInstall.dismissResult(updateOutcome.taskId) },
             containerColor = MaterialTheme.colorScheme.surface,
             titleContentColor = MaterialTheme.colorScheme.onSurface,
             textContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = AppAlpha.onSurfaceSecondary),
@@ -1440,12 +1326,27 @@ fun ExtensionsScreen(
                 }
             },
             confirmButton = {
-                DialogConfirmButton(text = "确定", onClick = { ExtensionInstall.dismissResult() })
+                DialogConfirmButton(
+                    text = "确定",
+                    onClick = { ExtensionInstall.dismissResult(updateOutcome.taskId) }
+                )
             }
         )
     }
 }
 
+
+/**
+ * The name a run is listed under: the repository's short name where the address names one, and
+ * otherwise the archive's own file name. The whole address said nothing in a one-line status and
+ * pushed the extension's name out of it.
+ */
+private fun extensionDisplayName(url: String): String {
+    val repo = parseRepoName(url)?.substringAfter("/")
+    if (repo != null) return repo
+    val file = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+    return file.ifBlank { url }
+}
 
 @Composable
 private fun ExtensionEntry(
@@ -1535,11 +1436,7 @@ private fun ExtensionEntry(
                         label = "检查更新",
                         isBusy = isChecking,
                         busyIndicator = {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = accentColor
-                            )
+                            InlineLoading(size = 16, color = accentColor)
                         },
                         icon = Icons.Outlined.Refresh,
                         buttonText = "检查",

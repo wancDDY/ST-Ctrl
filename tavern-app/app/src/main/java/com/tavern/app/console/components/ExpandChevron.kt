@@ -1,7 +1,6 @@
 package com.tavern.app.console.components
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.Icon
@@ -11,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import com.tavern.app.console.theme.LocalFluentMotion
+import com.tavern.app.console.theme.expandF
 
 /**
  * The disclosure arrow, turning rather than being swapped.
@@ -27,9 +27,11 @@ fun ExpandChevron(
     contentDescription: String? = null,
 ) {
     val motion = LocalFluentMotion.current
+    // The block opens on the expand tier, so the arrow has to be on it too: settle is quicker and
+    // more damped, so the arrow landed first and the content was still opening underneath it.
     val turn by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
-        animationSpec = tween(motion.expandMs, easing = motion.easingMove),
+        animationSpec = motion.expandF(),
         label = "chevronTurn",
     )
     Icon(

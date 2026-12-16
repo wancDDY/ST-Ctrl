@@ -1,6 +1,7 @@
 package com.tavern.app.console.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -15,7 +16,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -30,21 +30,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.NewReleases
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.SystemUpdate
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -56,9 +52,10 @@ import androidx.compose.ui.unit.dp
 import com.tavern.app.console.ConsoleTask
 import com.tavern.app.console.theme.AppAlpha
 import com.tavern.app.console.theme.AppDimens
-import com.tavern.app.console.theme.AppCardShape
 import com.tavern.app.console.theme.AppSpacing
 import com.tavern.app.console.theme.LocalAppColors
+import com.tavern.app.console.theme.LocalFluentMotion
+import com.tavern.app.console.theme.offsetSpring
 import com.tavern.app.node.NodeState
 
 private fun compactStatusText(text: String, isRunning: Boolean): String {
@@ -87,18 +84,11 @@ internal data class TaskIslandDisplay(
 )
 
 /**
- * Notice for an update found in the background. The island is one narrow slot,
- * so the text names the version instead of repeating the same headline for both
- * cases.
+ * Notice for an update found in the background. The island is one narrow slot, so the text names
+ * the version rather than repeating a headline.
  */
 internal fun pendingNoticeText(updates: com.tavern.app.update.PeriodicUpdateChecker.PendingUpdates): String? =
-    when {
-        updates.appVersion != null && updates.coreVersion != null ->
-            "v${updates.appVersion}，核心 ${updates.coreVersion}"
-        updates.appVersion != null -> "新版本 v${updates.appVersion}"
-        updates.coreVersion != null -> "核心 ${updates.coreVersion}"
-        else -> null
-    }
+    updates.appVersion?.let { "新版本 v$it" }
 
 internal fun resolveTaskIslandDisplay(
     tasks: List<ConsoleTask>,
@@ -135,13 +125,12 @@ fun ConsoleTopBar(
     versionNoticeText: String? = null,
     updateNoticeText: String? = null,
     backupNoticeText: String? = null,
-    backupInProgress: Boolean = false,
+    notificationNoticeText: String? = null,
     onInflightClick: () -> Unit = {},
-    /** Bounds of the task pill in root coordinates, so a panel can be centred on it. */
-    onIslandBounds: (Rect) -> Unit = {},
     onVersionNoticeClick: () -> Unit = {},
     onUpdateNoticeClick: () -> Unit = {},
-    onBackupNoticeClick: () -> Unit = {}
+    onBackupNoticeClick: () -> Unit = {},
+    onNotificationNoticeClick: () -> Unit = {}
 ) {
     val state by NodeState.state.collectAsState()
     val isRunning = state == NodeState.State.RUNNING
@@ -169,10 +158,15 @@ fun ConsoleTopBar(
 
         // A pending update outranks the changelog reminder: it is the one the
         // user can act on. Both share the slot, so only one is shown at a time.
+        //
+        // Four notices share it, and whichever holds it is the one a tap acts on, so the order
+        // here is the same order the click below reads.
+        val noticeText = updateNoticeText ?: backupNoticeText ?: versionNoticeText
+            ?: notificationNoticeText
         val chip = resolveTaskIslandDisplay(
             tasks = tasks,
             doneText = doneNotice?.text,
-            versionNoticeText = updateNoticeText ?: backupNoticeText ?: versionNoticeText
+            versionNoticeText = noticeText
         )
 
         // The slot keeps a gutter of its own on both sides. A long report has to shrink into an
@@ -186,40 +180,33 @@ fun ConsoleTopBar(
             contentAlignment = Alignment.Center
         ) {
             if (chip.text != null) {
-                // The bar reports where the pill sits so the panel it opens can centre on it. A
-                // menu anchored to one edge of the pill drifts off-centre as the label grows.
-                Box(
-                    modifier = Modifier.onGloballyPositioned { coordinates ->
-                        onIslandBounds(coordinates.boundsInRoot())
-                    }
-                ) {
-                    InFlightChipHost(
-                        text = chip.text,
-                        isRunning = chip.running,
-                        isInfo = chip.info,
-                        isUpdate = updateNoticeText != null,
-                        completionSuccess = doneNotice?.success,
-                        onClick = {
-                            if (chip.running) {
-                                onInflightClick()
-                            } else if (chip.info) {
-                                when {
-                                    updateNoticeText != null -> onUpdateNoticeClick()
-                                    backupNoticeText != null -> onBackupNoticeClick()
-                                    else -> onVersionNoticeClick()
-                                }
+                InFlightChipHost(
+                    text = chip.text,
+                    isRunning = chip.running,
+                    isInfo = chip.info,
+                    isUpdate = updateNoticeText != null,
+                    isNotification = notificationNoticeText != null,
+                    completionSuccess = doneNotice?.success,
+                    onClick = {
+                        if (chip.running) {
+                            onInflightClick()
+                        } else if (chip.info) {
+                            when {
+                                updateNoticeText != null -> onUpdateNoticeClick()
+                                backupNoticeText != null -> onBackupNoticeClick()
+                                versionNoticeText != null -> onVersionNoticeClick()
+                                else -> onNotificationNoticeClick()
                             }
-                        },
-                        modifier = Modifier.widthIn(max = 200.dp)
-                    )
-                }
+                        }
+                    },
+                    modifier = Modifier.widthIn(max = 200.dp)
+                )
             }
         }
 
         RunStateBadge(
             isRunning = isRunning,
             isStarting = isStarting,
-            isBackingUp = backupInProgress,
             color = textColor,
         )
     }
@@ -229,19 +216,22 @@ fun ConsoleTopBar(
 private fun RunStateBadge(
     isRunning: Boolean,
     isStarting: Boolean,
-    isBackingUp: Boolean,
     color: Color,
 ) {
     val appColors = LocalAppColors.current
     Row(verticalAlignment = Alignment.CenterVertically) {
-        // While a backup runs, the service is down on purpose; the red "stopped"
-        // state would read as a fault.
-        val dotColor = when {
-            isRunning -> appColors.success
-            isStarting -> appColors.warning
-            isBackingUp -> appColors.warning
-            else -> appColors.error
-        }
+        // The colour is animated because the dot is the only thing on the bar that reports the
+        // service, and a red-to-green cut in one frame reads as a repaint rather than as the
+        // service having come up.
+        val dotColor by animateColorAsState(
+            targetValue = when {
+                isRunning -> appColors.success
+                isStarting -> appColors.warning
+                else -> appColors.error
+            },
+            animationSpec = tween(160),
+            label = "runStateDot",
+        )
         Canvas(modifier = Modifier.size(AppDimens.statusDot)) {
             drawCircle(color = dotColor, radius = size.minDimension / 2)
         }
@@ -250,7 +240,6 @@ private fun RunStateBadge(
             text = when {
                 isRunning -> "运行中"
                 isStarting -> "启动中"
-                isBackingUp -> "备份中"
                 else -> "已停止"
             },
             style = MaterialTheme.typography.labelMedium,
@@ -269,19 +258,33 @@ private fun InFlightChipHost(
     isRunning: Boolean,
     isInfo: Boolean,
     isUpdate: Boolean,
+    /** The permission ask, which is an action like the update notice rather than a summary. */
+    isNotification: Boolean,
     completionSuccess: Boolean?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val appColors = LocalAppColors.current
+    val motion = LocalFluentMotion.current
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         AnimatedVisibility(
             visible = text != null,
             // Deliberately not filling the host: the pill has to be as wide as its own text, and
             // the host is what caps it. Filling made every report the width of the slot, which
             // read as a bar rather than as one item.
-            enter = fadeIn(animationSpec = tween(220)) + slideInVertically(animationSpec = tween(220), initialOffsetY = { -it / 2 }),
-            exit = fadeOut(animationSpec = tween(180)) + slideOutVertically(animationSpec = tween(180), targetOffsetY = { it / 2 })
+            // The slide is a spring so the pill can be interrupted by the next report while it is
+            // still arriving; the fade stays a tween, since alpha above 1 clamps and the overshoot
+            // would show as a pause at the end.
+            enter = fadeIn(animationSpec = tween(140)) +
+                slideInVertically(
+                    animationSpec = motion.offsetSpring(motion.settle),
+                    initialOffsetY = { -it / 2 },
+                ),
+            exit = fadeOut(animationSpec = tween(140)) +
+                slideOutVertically(
+                    animationSpec = motion.offsetSpring(motion.settle),
+                    targetOffsetY = { it / 2 },
+                )
         ) {
             val content = text ?: return@AnimatedVisibility
             val glyphColor = when {
@@ -326,12 +329,16 @@ private fun InFlightChipHost(
                         modifier = Modifier.size(AppDimens.iconSm)
                     )
                     isInfo -> Icon(
-                        imageVector = if (isUpdate) {
-                            Icons.Outlined.SystemUpdate
-                        } else {
-                            Icons.Outlined.NewReleases
+                        imageVector = when {
+                            isUpdate -> Icons.Outlined.SystemUpdate
+                            isNotification -> Icons.Outlined.NotificationsActive
+                            else -> Icons.Outlined.NewReleases
                         },
-                        contentDescription = if (isUpdate) "发现新版本" else "查看版本概要",
+                        contentDescription = when {
+                            isUpdate -> "发现新版本"
+                            isNotification -> "开启通知"
+                            else -> "查看版本概要"
+                        },
                         tint = glyphColor,
                         modifier = Modifier.size(AppDimens.iconSm)
                     )
@@ -363,83 +370,6 @@ private fun InFlightChipHost(
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
-            }
-        }
-    }
-}
-
-/**
- * The expanded list behind an island that reports more than one task. It is drawn over the page
- * instead of taking a row above it: a panel that owned layout space would push the page down at
- * the moment a background task started or finished, moving whatever the reader was looking at.
- *
- * The slot itself cannot name two operations, so this is where the full label of each one lives.
- */
-/** The panel's width. Fixed so the first frame already knows where to sit: measured, the panel
- * landed at the left edge for one frame and then jumped to the pill, which is what the opening
- * animation played back as a stutter. */
-internal val TaskPanelWidth = 280.dp
-
-@Composable
-fun TaskPanel(
-    tasks: List<ConsoleTask>,
-    onPick: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val appColors = LocalAppColors.current
-    // A panel that opens over the page needs its own surface: without one the rows floated on
-    // top of the page behind them, and the two labels read as text left lying over the cards.
-    Surface(
-        modifier = modifier,
-        shape = AppCardShape,
-        // The cards' own colour with nothing tinted over it: tonal elevation paints a colour
-        // derived from the primary over the surface, and the panel came out a shade greener than
-        // every card it opens above.
-        color = MaterialTheme.colorScheme.surface,
-        shadowElevation = 8.dp
-    ) {
-        Column {
-            tasks.forEachIndexed { index, task ->
-                if (index > 0) {
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = AppAlpha.hairline)
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onPick(task.kind) }
-                        .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(AppDimens.statusDot)
-                            .clip(CircleShape)
-                            .background(appColors.accent)
-                    )
-                    Spacer(modifier = Modifier.width(AppSpacing.sm))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = task.label,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (!task.detail.isNullOrBlank()) {
-                            Text(
-                                text = task.detail,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(AppSpacing.sm))
-                    TrailingChevron()
-                }
             }
         }
     }

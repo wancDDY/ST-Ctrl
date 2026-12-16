@@ -26,9 +26,18 @@ data class AppReleaseSummary(
  */
 object ReleaseNotes {
     private const val SECTION = "### "
-    private val olderRelease = Regex("^##\\s+v?\\d")
+    // A version heading ends this release's notes, whether it is written as "## v2.1.0" or
+    // "### v2.1.0": both appear in bodies that keep older releases at the end.
+    private val versionHeading = Regex("^#{2,3}\\s+v?\\d")
+    // Markdown table rows belong to the older-release table some bodies carry; as text they
+    // read as a line of pipes glued onto the last bullet.
+    private val tableRow = Regex("^\\|.*\\|?$")
     private val rule = Regex("^(-{3,}|\\*{3,})$")
     private val migrationTitles = setOf("升级步骤", "升级说明", "升级前请先备份")
+
+    /** Emphasis markers are markup, not words; the reader should not see them. */
+    private fun plainShape(line: String): String =
+        line.replace("**", "").replace("__", "").trim()
 
     fun parse(raw: String): AppReleaseSummary? {
         val text = raw.replace("\r\n", "\n").replace('\r', '\n').trim()
@@ -69,7 +78,7 @@ object ReleaseNotes {
             val trimmed = line.trim()
             if (belowRule) {
                 when {
-                    olderRelease.containsMatchIn(trimmed) -> break
+                    versionHeading.containsMatchIn(trimmed) -> break
                     trimmed.isEmpty() -> continue
                     trimmed.startsWith(SECTION) -> belowRule = false
                     else -> {
@@ -81,8 +90,9 @@ object ReleaseNotes {
             when {
                 // A version heading opens the older-release part of the file, but the
                 // document's own heading comes before any section and must not end it.
-                olderRelease.containsMatchIn(trimmed) -> if (sectionSeen) break
+                versionHeading.containsMatchIn(trimmed) -> if (sectionSeen) break
                 trimmed.isEmpty() -> Unit
+                tableRow.matches(trimmed) -> Unit
                 rule.matches(trimmed) -> {
                     flush()
                     belowRule = true
@@ -94,15 +104,15 @@ object ReleaseNotes {
                     sectionSeen = true
                 }
                 trimmed.startsWith("- ") || trimmed.startsWith("* ") -> {
-                    val item = trimmed.drop(2).trim()
+                    val item = plainShape(trimmed.drop(2).trim())
                     if (item.isEmpty()) Unit
                     else if (title == null) intro += item
                     else items += item
                 }
-                title == null -> intro += trimmed
-                items.isNotEmpty() -> items[items.lastIndex] = items.last() + " " + trimmed
-                summary.isNullOrBlank() -> summary = trimmed
-                else -> summary = summary + " " + trimmed
+                title == null -> intro += plainShape(trimmed)
+                items.isNotEmpty() -> items[items.lastIndex] = items.last() + " " + plainShape(trimmed)
+                summary.isNullOrBlank() -> summary = plainShape(trimmed)
+                else -> summary = summary + " " + plainShape(trimmed)
             }
         }
         flush()

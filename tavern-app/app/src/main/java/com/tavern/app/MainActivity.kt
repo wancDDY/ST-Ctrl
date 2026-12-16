@@ -29,7 +29,6 @@ import com.tavern.app.node.NodeRunner
 import com.tavern.app.node.NodeState
 import com.tavern.app.service.KeepAliveMonitor
 import com.tavern.app.service.TavernForegroundService
-import com.tavern.app.util.AssetExtractor
 import com.tavern.app.webview.TavernWebView
 import com.tavern.app.webview.WebViewBridge
 import kotlinx.coroutines.Dispatchers
@@ -38,16 +37,15 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var keepAliveMonitor: KeepAliveMonitor
+    internal lateinit var keepAliveMonitor: KeepAliveMonitor
     private var webView: TavernWebView? = null
-    private var consoleShown = false
+    internal var consoleShown = false
     // A tavern entry tapped before the service was ready; honoured on RUNNING.
     private var pendingEnterTavern = false
 
@@ -60,11 +58,14 @@ class MainActivity : ComponentActivity() {
     private var recreatedUnderUser = false
     private var lastLoadedPort = 0
     private var loadedCompatMode: Boolean? = null
-    private var loadedPerfFactor: Double? = null
     private var loadedTavernReloadHash: String? = null
     private var tavernFullscreen = false
-    private var nodeStoppedByUser = false
+    internal var nodeStoppedByUser = false
     private val consoleStartRoute = mutableStateOf("home")
+    // Bumped each time the console is entered from the tavern. The console keeps its navigation
+    // state while the page is on screen, so without this the reader comes back to whichever tab
+    // they left — and the entry card's place is taken by whatever row that tab has there.
+    private val consoleReturnKey = mutableStateOf(0)
     // Mirrors whether showConsole parked a tavern page the user had opened in the
     // background instead of destroying it. A live WebView is not enough: a background
     // reload creates the page without anyone entering the tavern, and the home entry
@@ -74,6 +75,14 @@ class MainActivity : ComponentActivity() {
     private var tavernWasShown = false
     // Set when the page needs reloading but the tavern is on screen; applied on entry.
     private var pendingTavernReload = false
+    /**
+     * Why a reload is held back while the page is writing a reply.
+     *
+     * A reply in flight lives in the page: reloading it takes the whole answer with it, and no
+     * event reaches the reader afterwards. The reason waits here and the reload runs once the page
+     * reports the reply has ended.
+     */
+    private var deferredTavernReload: String? = null
 
     // Engine version read once at launch: the tavern entry asks for it before any page
     // exists, and the read can block, so it must not happen on the entry itself.
@@ -94,8 +103,13 @@ class MainActivity : ComponentActivity() {
         private const val IDLE_FIRST_TICK_MS = 30_000L
         private const val IDLE_TICK_MS = 60_000L
 
+        // The end of a reply is reported to a state the console polls rather than to a flow, so the
+        // wait for a held-back reload is a poll as well. One second is the granularity the reader
+        // notices as "as soon as the reply ended".
+        private const val DEFERRED_RELOAD_POLL_MS = 1_000L
+
         // survive Activity recreation during startup (config change)
-        private val starting = java.util.concurrent.atomic.AtomicBoolean(false)
+        internal val starting = java.util.concurrent.atomic.AtomicBoolean(false)
         @Volatile private var lanProxy: com.tavern.app.util.LanProxy? = null
         @Volatile private var activeInstance: MainActivity? = null
 
@@ -103,6 +117,20 @@ class MainActivity : ComponentActivity() {
         fun refreshActiveWebViewPerf() {
             val activity = activeInstance ?: return
             activity.runOnUiThread { activity.webView?.applyPerformanceProfile() }
+        }
+
+        /**
+         * Freezes a page the reply has just left behind. A page paused mid-reply stopped its
+         * timers, so the reply's end never reached the bridge while the console was open.
+         */
+        @JvmStatic
+        fun onReplyFinished() {
+            val activity = activeInstance ?: return
+            activity.runOnUiThread {
+                if (!activity.isDestroyed && activity.composeScreen.value == "console") {
+                    activity.pauseTavernIfHidden()
+                }
+            }
         }
 
         fun startLanProxyIfNeededStatic(port: Int) {
@@ -151,7 +179,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val composeScreen = mutableStateOf("startup")
+    internal val composeScreen = mutableStateOf("startup")
     private var contentViewIsCompose = false // true when setContent is active, false after setContentView
     private var nodeStateReceiver: android.content.BroadcastReceiver? = null
 
@@ -160,6 +188,20 @@ class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
+
+    /**
+     * Opens the system permission dialog for the running-service notification.
+     *
+     * The home tab's notice is what asks the reader first: the request is made only after the
+     * sentence about what the notifications carry has been on screen. Pressed once, the answer is
+     * kept either way — the notice is a way to ask, not a nag on every launch.
+     */
+    private fun requestNotificationPermission() {
+        val checker = com.tavern.app.update.PeriodicUpdateChecker
+        if (!checker.shouldRequestNotificationPermission(this)) return
+        checker.markNotificationPermissionPrompted(this)
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
 
     // file chooser: single callback to avoid stale refs
     private var pendingFileCallback: android.webkit.ValueCallback<Array<android.net.Uri>>? = null
@@ -325,7 +367,7 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        if (action == "com.stctrl.mobile.ENTER_TAVERN") {
+        if (action == com.tavern.app.service.TavernForegroundService.ACTION_ENTER_TAVERN) {
             requestEnterTavern()
         } else if (action == com.tavern.app.service.TavernForegroundService.ACTION_ENTER_CONSOLE) {
             val port = NodeState.port.value
@@ -335,7 +377,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        com.tavern.app.ApplicationState.ctx = this
+        // A tap on the reply notice while the process was gone arrives here, not at
+        // onNewIntent. Parking the request lets the boot observer open the page as soon as the
+        // service answers, instead of dropping the reader on the console.
+        if (intent?.action == com.tavern.app.service.TavernForegroundService.ACTION_ENTER_TAVERN) {
+            pendingEnterTavern = true
+        }
+        // ApplicationState.ctx stays the Application: the only callers write preferences, and an
+        // Activity stored there would outlive this screen until the next onCreate replaces it.
         com.tavern.app.update.CoreUpdater.clearStaleUpdateLock(applicationContext)
         keepAliveMonitor = KeepAliveMonitor(applicationContext)
         // Wire blob export → SAF save
@@ -401,11 +450,9 @@ class MainActivity : ComponentActivity() {
         // Sync NodeState from :node process via broadcasts
         nodeStateReceiver = NodeState.initAsSecondary(this)
 
-        if (com.tavern.app.update.PeriodicUpdateChecker.shouldRequestNotificationPermission(this)) {
-            com.tavern.app.update.PeriodicUpdateChecker.markNotificationPermissionPrompted(this)
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-
+        // The permission is asked from the home tab's notice, not here: launched at cold start the
+        // system dialog covered a screen the reader had not seen yet, so nothing on it explained
+        // what the notifications are for.
 
         // Read the engine version while nothing depends on it, so the tavern entry can
         // decide synchronously whether to offer compat rendering before loading a page.
@@ -431,6 +478,30 @@ class MainActivity : ComponentActivity() {
                     requestTavernReload("data changed in the console")
                 } else {
                     android.util.Log.i("STCtrlRefresh", "request ignored; webView=${webView != null} node=${NodeState.state.value}")
+                }
+            }
+        }
+
+        // Applies the reload that a reply in flight held back. The page reports the end of a reply
+        // to a polled state rather than to a flow, so waiting for it is a loop here; it runs
+        // wherever the reader is by then, since the reload belongs to the background page and not
+        // to the screen that asked for it.
+        lifecycleScope.launch {
+            while (isActive) {
+                kotlinx.coroutines.delay(DEFERRED_RELOAD_POLL_MS)
+                val reason = deferredTavernReload ?: continue
+                if (com.tavern.app.console.GenerationState.busy()) continue
+                deferredTavernReload = null
+                // The same gate a request made now passes: without a live page nothing is stale,
+                // and a page loaded against a service that has since stopped only shows a load
+                // error nobody asked for.
+                if (webView != null && NodeState.state.value == NodeState.State.RUNNING) {
+                    requestTavernReload(reason)
+                } else {
+                    android.util.Log.i(
+                        "STCtrlRefresh",
+                        "held-back reload dropped; webView=${webView != null} node=${NodeState.state.value}",
+                    )
                 }
             }
         }
@@ -486,6 +557,7 @@ class MainActivity : ComponentActivity() {
                             "console" -> ConsoleNavHost(
                                 onBack = { handleConsoleExit() },
                                 startRoute = consoleStartRoute.value,
+                                returnToHomeKey = consoleReturnKey.value,
                                 onStartRouteApplied = { consoleStartRoute.value = "home" },
                                 tavernInBackground = tavernInBackground.value,
                                 onEnterTavern = { requestEnterTavern() },
@@ -493,7 +565,8 @@ class MainActivity : ComponentActivity() {
                                 onRefreshTavern = { refreshTavern(NodeState.port.value) },
                                 onStopNode = { stopNodeWithFeedback() },
                                 onStartNode = { lifecycleScope.launch { doStartTavern() } },
-                                onCancelEnterTavern = { cancelEnterTavern() }
+                                onCancelEnterTavern = { cancelEnterTavern() },
+                                onRequestNotificationPermission = { requestNotificationPermission() }
                             )
                             else -> StartupScreen(
                                 onStart = { startTavern() },
@@ -511,6 +584,9 @@ class MainActivity : ComponentActivity() {
         watchForStalledBoot()
 
         var pendingBackCheck = false
+        // A press that arrives while the page is being asked is a real press: dropping it made a
+        // quick double press behave like a single one, and the reader had no way to tell.
+        var backPressedDuringCheck = false
         val backCallback = object : OnBackPressedCallback(composeScreen.value == "webview") {
             override fun handleOnBackPressed() {
                 val wv = webView
@@ -530,29 +606,51 @@ class MainActivity : ComponentActivity() {
                     return
                 }
 
+                // off the tavern's own pages — a documentation link that opened in this view
+                // before the hand-off existed. Back belongs to the tavern here, not to the console.
+                if (!onLivePort) {
+                    wv.loadUrl("http://127.0.0.1:$live/")
+                    lastBackTime = 0L
+                    return
+                }
+
                 // Ask the tavern frontend to close open panels before leaving.
-                if (!pendingBackCheck) {
-                    pendingBackCheck = true
-                    wv.evaluateJavascript(
-                        "(function(){try{var f=window.__ctrlHandleBack;return(typeof f==='function')?String(f()):'noop';}catch(e){return'noop';}})();"
-                    ) { raw ->
-                        runOnUiThread {
-                            pendingBackCheck = false
-                            if ((raw ?: "").trim('"', ' ', '\n').lowercase() == "consumed") {
-                                lastBackTime = 0L
-                                return@runOnUiThread
-                            }
-                            val now = System.currentTimeMillis()
-                            if (now - lastBackTime < 2000) {
-                                val keepAlive = com.tavern.app.console.SettingsState.keepTavernAlive()
-                                if (keepAlive) AppToast.show(this@MainActivity, "核心在后台继续运行", Toast.LENGTH_SHORT)
-                                showConsole(NodeState.port.value)
-                                lastBackTime = 0L
-                            } else {
-                                lastBackTime = now
-                                AppToast.show(this@MainActivity, "再按一次返回控制台", Toast.LENGTH_SHORT)
-                            }
+                if (pendingBackCheck) {
+                    backPressedDuringCheck = true
+                    return
+                }
+                pendingBackCheck = true
+                wv.evaluateJavascript(
+                    "(function(){try{var f=window.__ctrlHandleBack;return(typeof f==='function')?String(f()):'noop';}catch(e){return'noop';}})();"
+                ) { raw ->
+                    runOnUiThread {
+                        pendingBackCheck = false
+                        if ((raw ?: "").trim('"', ' ', '\n').lowercase() == "consumed") {
+                            backPressedDuringCheck = false
+                            lastBackTime = 0L
+                            return@runOnUiThread
                         }
+                        // Nothing was dismissed, so the press that arrived meanwhile still has
+                        // work to do. Only replayed here: a consumed press already acted.
+                        if (backPressedDuringCheck) {
+                            backPressedDuringCheck = false
+                            handleOnBackPressed()
+                            return@runOnUiThread
+                        }
+                        // The tavern's own root page is one press away from the console, and
+                        // that press is the same key that closes a chat: it is too easy to
+                        // land here while leaving a chat and lose the tavern with it. Two
+                        // presses, the second within two seconds, and the first says so.
+                        val now = System.currentTimeMillis()
+                        if (now - lastBackTime > 2000L) {
+                            lastBackTime = now
+                            AppToast.show(this@MainActivity, "再按一次返回控制台", Toast.LENGTH_SHORT)
+                            return@runOnUiThread
+                        }
+                        val keepAlive = com.tavern.app.console.SettingsState.keepTavernAlive()
+                        if (keepAlive) AppToast.show(this@MainActivity, "核心在后台继续运行", Toast.LENGTH_SHORT)
+                        showConsole(NodeState.port.value)
+                        lastBackTime = 0L
                     }
                 }
             }
@@ -594,6 +692,22 @@ class MainActivity : ComponentActivity() {
             }
             startTavern()
         }
+    }
+
+    /**
+     * A previous build's node can still hold the core directory while this one unpacks over it.
+     * Best effort with a short ceiling: refusing to start would be worse than the risk.
+     */
+    internal suspend fun stopStaleNode(context: android.content.Context) = withContext(Dispatchers.IO) {
+        val port = com.tavern.app.console.SettingsState.nodePort()
+        if (!com.tavern.app.node.NodeRunner.isPortOpen(port)) return@withContext
+        com.tavern.app.node.NodeRunner.requestStop(context)
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (System.currentTimeMillis() < deadline) {
+            if (!com.tavern.app.node.NodeRunner.isPortOpen(port)) return@withContext
+            kotlinx.coroutines.delay(100)
+        }
+        com.tavern.app.log.TavernLog.boot('w', "上一版服务仍占用核心目录，继续解压")
     }
 
     /** Stop Node via IPC, wait for the :node process to actually release the
@@ -660,8 +774,12 @@ class MainActivity : ComponentActivity() {
             val port = com.tavern.app.console.SettingsState.nodePort()
             val healthy = try {
                 withContext(Dispatchers.IO) {
+                    // A healthy listener on the port is not proof it is ours: another ST Ctrl
+                    // install (old version, debug build) can be the one answering there. Its
+                    // own :node process is what tells the two apart.
                     com.tavern.app.node.NodeRunner.isPortOpen(port) &&
-                        com.tavern.app.node.NodeRunner.isNodeHealthy(port)
+                        com.tavern.app.node.NodeRunner.isNodeHealthy(port) &&
+                        com.tavern.app.node.NodeRuntimeStats.isNodeProcessRunning(applicationContext)
                 }
             } finally {
                 resumeProbeRunning.set(false)
@@ -798,247 +916,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun doStartTavern() {
-        val currentState = NodeState.state.value
-        Log.i("MainActivity", "Starting Node from state=$currentState")
-        if (currentState == NodeState.State.RUNNING) {
-            if (composeScreen.value != "webview") showConsole(NodeState.port.value)
-            return
-        }
-        if (currentState == NodeState.State.STARTING) return
-        if (currentState == NodeState.State.STOPPING) {
-            lifecycleScope.launch {
-                while (NodeState.state.value == NodeState.State.STOPPING) {
-                    kotlinx.coroutines.delay(100)
-                }
-                doStartTavern()
-            }
-            return
-        }
-        nodeStoppedByUser = false
-        // Atomic lock prevents concurrent startup.
-        if (!starting.compareAndSet(false, true)) return
-        NodeState.beginStart()
-
-        lifecycleScope.launch {
-            try {
-                NodeState.setStarting()
-                NodeState.setProgress(0.01f, "检查核心代码…")
-
-                // Reset any stale native state from previous failed attempt — no-op
-                // in the main process: Node always lives in :node process.
-
-                // A killed update leaves the reader's data in a backup folder and may leave no
-                // core at all. Put that back before anything decides the core needs extracting:
-                // extracting first would hand out a fresh core with an empty data directory.
-                withContext(Dispatchers.IO) {
-                    com.tavern.app.update.CoreUpdater.recoverInterruptedUpdate(this@MainActivity)
-                }
-
-                // Extract core, map progress 0→30%
-                val needsExtract = AssetExtractor.needsExtraction(this@MainActivity)
-
-                val coreDir = if (needsExtract) {
-                    NodeState.setProgress(0.05f, "正在解压核心代码…")
-                    com.tavern.app.log.TavernLog.boot('i', "开始解压核心代码…")
-                    val extracted = withContext(Dispatchers.IO) {
-                        AssetExtractor.extractCore(
-                            this@MainActivity,
-                            onEntry = { entries ->
-                                // The archive has no readable total, so the caption
-                                // carries the work done while the bar stays honest
-                                // about not knowing the end.
-                                NodeState.setUnmeasuredProgress(0.05f, "正在解压核心代码… $entries 项")
-                            },
-                            onPhase = { phase ->
-                                // Restoring the reader's data has no entry count of its own;
-                                // saying nothing there is what made a slow restore look like
-                                // a stalled extraction.
-                                NodeState.setUnmeasuredProgress(0.25f, phase)
-                            },
-                        )
-                    }
-                    val dir = extracted.getOrElse {
-                        com.tavern.app.log.TavernLog.boot('e', "核心解压失败：${it.message}")
-                        NodeState.setError("核心代码解压失败：${it.message}")
-                        return@launch
-                    }
-                    com.tavern.app.log.TavernLog.boot('i', "核心解压完成")
-                    NodeState.setProgress(0.25f, "解压完成")
-                    dir
-                } else {
-                    NodeState.setProgress(0.25f, "核心代码已就绪")
-                    AssetExtractor.getCoreDir(this@MainActivity)
-                }
-                // Start Node, map progress 30→95%
-                // Populate engine heuristics
-                val settingsFile = java.io.File(coreDir, "data/default-user/settings.json")
-                com.tavern.app.console.SettingsState.heuristicBackupKb =
-                    if (settingsFile.exists()) settingsFile.length() / 1024 else 0
-                val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
-                val memInfo = android.app.ActivityManager.MemoryInfo()
-                am.getMemoryInfo(memInfo)
-                com.tavern.app.console.SettingsState.heuristicTotalRamMb = memInfo.totalMem / (1024 * 1024)
-                com.tavern.app.console.SettingsState.heuristicIsEmulator =
-                    com.tavern.app.util.DeviceDetector.isEmulator()
-
-                val lanIp = try {
-                    java.net.NetworkInterface.getNetworkInterfaces()?.toList()?.flatMap { ifc ->
-                        ifc.inetAddresses?.toList() ?: emptyList()
-                    }?.firstOrNull { addr ->
-                        !addr.isLoopbackAddress && addr is java.net.Inet4Address && addr.isSiteLocalAddress
-                    }?.hostAddress ?: ""
-                } catch (_: Exception) { "" }
-                com.tavern.app.ApplicationState.lanIp = lanIp
-
-                // Compute perf params in the MAIN process and ship them to
-                // :node via SharedPreferences — UI and Node stay consistent.
-                com.tavern.app.console.SettingsState.preparePerfParams(this@MainActivity)
-                com.tavern.app.console.SettingsState.writeTavernServerOpts(this@MainActivity, coreDir)
-                withContext(Dispatchers.IO) {
-                    com.tavern.app.update.CoreUpdater.ensureRuntimePatches(
-                        this@MainActivity,
-                        coreDir
-                    )
-                }
-
-                // Node always runs in the :node process — ask TavernForegroundService
-                // to start it there. Progress/state comes back via NodeState broadcasts.
-                NodeState.setProgress(0.3f, "等待服务就绪…")
-                com.tavern.app.node.NodeRunner.requestStart(this@MainActivity)
-
-                // No WebView warm-up in this flow. Creating it loads the whole tavern page — a
-                // 700 KB document plus its scripts — on the main thread, and doing that during
-                // startup starved the wait loop of its suspensions: the state machine stayed at
-                // STARTING and the entry screen stopped reacting to input, while the core itself
-                // was already answering. The WebView is created on demand when a page is opened.
-
-                // Wait for RUNNING (or ERROR) broadcast, or detect health directly —
-                // belt-and-braces in case :node is already up and never re-broadcasts.
-                //
-                // The port comes from settings, not from NodeState: the service reads
-                // it from settings when it starts, so after a port change that state
-                // still holds the previous run's port and this loop would poll the old
-                // one until the boot timed out — which left the entry dialog sitting at
-                // the end of its progress bar with the service actually up.
-                val port = com.tavern.app.console.SettingsState.nodePort()
-                NodeState.setPort(port)
-                // A plain background thread keeps the answer fresh. The wait loop below only
-                // reads it and sleeps, so nothing it does can be starved out of a dispatcher
-                // or parked inside a probe.
-                val coreAnswering = java.util.concurrent.atomic.AtomicBoolean(false)
-                val portProbe = Thread {
-                    var ticks = 0
-                    while (!Thread.currentThread().isInterrupted) {
-                        val open = try {
-                            com.tavern.app.node.NodeRunner.isPortOpen(port)
-                        } catch (_: Exception) {
-                            false
-                        }
-                        coreAnswering.set(open)
-                        ticks += 1
-                        if (ticks % 6 == 0) {
-                            com.tavern.app.log.BootTrace.log(
-                                this@MainActivity,
-                                "probe open=$open state=${NodeState.state.value.name}",
-                            )
-                        }
-                        try {
-                            Thread.sleep(500)
-                        } catch (_: InterruptedException) {
-                            return@Thread
-                        }
-                    }
-                }
-                portProbe.isDaemon = true
-                portProbe.start()
-                var announcedListening = false
-                var lastWaitLine = ""
-                var waitIterations = 0
-                val finalState = withTimeoutOrNull(com.tavern.app.node.NodeRunner.STARTUP_TIMEOUT_MS) {
-                    while (true) {
-                        val s = NodeState.state.value
-                        if (s == NodeState.State.RUNNING || s == NodeState.State.ERROR) break
-                        // Read-only: the probe thread owns the network call.
-                        val listening = coreAnswering.get()
-                        // Answering on its own port is the fact that decides the boot: the health
-                        // probe adds a second deadline, and asking the ActivityManager for the node
-                        // process could park this loop on its own.
-                        if (listening) {
-                            Log.i("MainActivity", "Adopting the running service on port $port")
-                            NodeState.setRunning(port)
-                            break
-                        }
-                        waitIterations += 1
-                        val waitLine = "wait state=${s.name} listening=$listening port=$port"
-                        // A heartbeat every few seconds is what tells a stalled loop from a loop
-                        // that simply has nothing new to report.
-                        if (waitLine != lastWaitLine || waitIterations % 10 == 0) {
-                            lastWaitLine = waitLine
-                            com.tavern.app.log.BootTrace.log(
-                                this@MainActivity,
-                                "$waitLine iter=$waitIterations",
-                            )
-                        }
-                        // Without this suspension the loop spins as fast as the probes return:
-                        // the main thread never gets a chance to draw or handle input, and the
-                        // startup timeout never fires because nothing ever suspends.
-                        kotlinx.coroutines.delay(500)
-                    }
-                    NodeState.state.value
-                }
-                portProbe.interrupt()
-
-                NodeState.setProgress(0.97f, "加载核心界面…")
-
-                when (finalState) {
-                    NodeState.State.RUNNING -> {
-                        // A fresh session: the next timeout may use its own retry.
-                        lateNodeRetryUsed = false
-                        keepAliveMonitor.schedule()
-                        startNodeHeartbeat()
-                        // Start LAN proxy if user has it enabled in settings
-                        startLanProxyIfNeededStatic(port)
-                        com.tavern.app.log.TavernLog.boot('i', "核心服务就绪 (port=$port)")
-                        // The console comes up after the first boot only while it is the
-                        // surface that should be in front: a page opened from the entry
-                        // dialog clears consoleShown on its way in, and this branch used
-                        // to take that as "show the console" and cover the page it had
-                        // just opened.
-                        if (!consoleShown && composeScreen.value != "webview") {
-                            // Trigger the switch while the brand zoom-fade is still
-                            // running (~280ms into the 420ms animation) so the
-                            // console fades in over it — no empty gap.
-                            kotlinx.coroutines.delay(280)
-                            showConsole(port)
-                        }
-                    }
-                    NodeState.State.ERROR -> {
-                        com.tavern.app.log.TavernLog.boot('e', "启动失败：${NodeState.lastError.value ?: "未知"}")
-                        NodeState.setError(NodeState.lastError.value ?: "核心服务启动失败")
-                    }
-                    else -> {
-                        com.tavern.app.log.TavernLog.boot('e', "启动超时（STARTUP_TIMEOUT_MS=${com.tavern.app.node.NodeRunner.STARTUP_TIMEOUT_MS}）")
-                        NodeState.setError("启动超时，请检查日志")
-                        watchForLateNodeStart(port)
-                    }
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                starting.set(false)
-                NodeState.endStart()
-                throw e  // don't swallow cancellation
-            } catch (e: Exception) {
-                NodeState.setError(e.message ?: "未知异常")
-                starting.set(false)
-                NodeState.endStart()
-            } finally {
-                starting.set(false)  // safety net for Error subtypes (OOM etc.)
-                NodeState.endStart()
-                // A tap on the tavern made while this boot ran is honoured on RUNNING;
-                // nothing else moves on its own now that the console stays put.
-            }
-        }
-    }
 
     /**
      * The boot that timed out may still come up: a device under memory pressure can
@@ -1046,7 +923,7 @@ class MainActivity : ComponentActivity() {
      * failed — a page left on its loading caption with no error is the one outcome the
      * reader cannot act on.
      */
-    private var lateNodeRetryUsed = false
+    internal var lateNodeRetryUsed = false
 
     /**
      * A boot that stops making progress never leaves the entry screen on its own.
@@ -1095,13 +972,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun watchForLateNodeStart(port: Int) {
+    internal fun watchForLateNodeStart(port: Int) {
         lifecycleScope.launch {
             val deadline = System.currentTimeMillis() + 60_000L
             while (isActive && System.currentTimeMillis() < deadline) {
                 if (NodeState.state.value == NodeState.State.RUNNING) return@launch
                 if (com.tavern.app.node.NodeRunner.isPortOpen(port) &&
-                    com.tavern.app.node.NodeRunner.isNodeHealthy(port)) {
+                    com.tavern.app.node.NodeRunner.isNodeHealthy(port) &&
+                    com.tavern.app.node.NodeRuntimeStats.isNodeProcessRunning(applicationContext)) {
                     NodeState.setRunning(port)
                     com.tavern.app.log.TavernLog.boot('i', "服务在等待超时后已就绪，状态已恢复")
                     keepAliveMonitor.schedule()
@@ -1123,7 +1001,7 @@ class MainActivity : ComponentActivity() {
                 // Reported rather than left silent: the console home shows the error
                 // and the start button, which is what the reader can act on.
                 com.tavern.app.log.TavernLog.boot('e', "启动超时且重试失败，已停止等待")
-                NodeState.setError("启动超时，请点按重试或查看运行日志")
+                NodeState.setError("启动超时，请重试或查看运行日志")
             }
         }
     }
@@ -1139,7 +1017,7 @@ class MainActivity : ComponentActivity() {
     // background.
     private var heartbeatJob: kotlinx.coroutines.Job? = null
 
-    private fun startNodeHeartbeat() {
+    internal fun startNodeHeartbeat() {
         heartbeatJob?.cancel()
         heartbeatJob = lifecycleScope.launch {
             while (isActive) {
@@ -1179,7 +1057,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun showConsole(port: Int, startRoute: String = "home") {
+    internal fun showConsole(port: Int, startRoute: String = "home") {
+        if (composeScreen.value == "webview") consoleReturnKey.value += 1
         com.tavern.app.ApplicationState.tavernPageOpen = false
         lastBackTime = 0L
         consoleShown = true
@@ -1195,11 +1074,16 @@ class MainActivity : ComponentActivity() {
         scheduleAutoBackupWhenIdle()
         val keepAlive = com.tavern.app.console.SettingsState.keepTavernAlive()
         if (keepAlive) {
-            webView?.pauseRendering()
+            if (!com.tavern.app.console.GenerationState.busy()) {
+                pauseTavernIfHidden()
+            }
         } else {
             webView?.destroy()
             webView = null
             lastLoadedPort = 0
+            // The bridge that reports the end of a reply goes down with the page.
+            com.tavern.app.console.GenerationState.reset()
+            com.tavern.app.service.GenerationNotice.cancelScheduled()
         }
         // A page the user never opened is not "in the background", whatever the
         // WebView's state: only an entry puts the tavern behind the console.
@@ -1225,6 +1109,7 @@ class MainActivity : ComponentActivity() {
                             ConsoleNavHost(
                                 onBack = { handleConsoleExit() },
                                 startRoute = startRoute,
+                                returnToHomeKey = consoleReturnKey.value,
                                 onStartRouteApplied = { consoleStartRoute.value = "home" },
                                 tavernInBackground = tavernInBackground.value,
                                 // Read the live port when the tap happens. This Compose
@@ -1236,7 +1121,8 @@ class MainActivity : ComponentActivity() {
                                 onRefreshTavern = { refreshTavern(NodeState.port.value) },
                                 onStopNode = { stopNodeWithFeedback() },
                                 onStartNode = { lifecycleScope.launch { doStartTavern() } },
-                                onCancelEnterTavern = { cancelEnterTavern() }
+                                onCancelEnterTavern = { cancelEnterTavern() },
+                                onRequestNotificationPermission = { requestNotificationPermission() }
                             )
                         }
                     }
@@ -1318,6 +1204,8 @@ class MainActivity : ComponentActivity() {
                 if (running && com.tavern.app.console.shouldDispatchMemoryNow(
                         composeScreen.value,
                         com.tavern.app.ApplicationState.appInForeground,
+                        generationBusy = com.tavern.app.console.GenerationState.busy(),
+                        generationSettled = com.tavern.app.console.GenerationState.settled(),
                     )
                 ) {
                     runCatching {
@@ -1343,17 +1231,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Reload the tavern UI from the node server without switching away from the
-     * console (the refresh-page action): rebuild the WebView and load the current
-     * URL in the background, so the next time the user opens the tavern it shows
-     * fresh content instead of a stale snapshot.
-     */
-    /**
-     * Reloads the tavern page, or defers it while that page is on screen. Reloading under
-     * the user's finger reads as the app randomly refreshing, and the new data is only
-     * needed the next time the page is opened anyway.
-     */
     /**
      * A page that failed to load while the service is up on a different port is a page
      * pointed at the wrong port, not a broken service. The address that failed decides
@@ -1386,8 +1263,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Reloads the tavern page, or defers it while that page is on screen. Reloading under
+     * the user's finger reads as the app randomly refreshing, and the new data is only
+     * needed the next time the page is opened anyway.
+     */
     private fun requestTavernReload(reason: String) {
-        if (composeScreen.value == "webview") {
+        // A reply being written lives in the page, so a reload now would take it and its streamed
+        // text with it, leaving the reader with the old content and nothing said about the loss.
+        // The reason is kept instead and the reload runs after the reply ends.
+        if (com.tavern.app.console.GenerationState.busy()) {
+            deferredTavernReload = reason
+            android.util.Log.i("STCtrlRefresh", "reload held back by a reply in flight: $reason")
+            return
+        }
+        if (composeScreen.value == "webview" && com.tavern.app.ApplicationState.appVisible) {
             pendingTavernReload = true
             android.util.Log.i("STCtrlRefresh", "reload deferred until next entry: $reason")
             return
@@ -1414,14 +1304,23 @@ class MainActivity : ComponentActivity() {
         wv.loadTavern(port)
         lastLoadedPort = port
         loadedCompatMode = com.tavern.app.console.SettingsState.compatModeEnabled()
-        loadedPerfFactor = com.tavern.app.console.SettingsState.currentFactor()
         loadedTavernReloadHash = com.tavern.app.console.SettingsState.tavernReloadHash()
+    }
+
+    private fun pauseTavernIfHidden() {
+        if (composeScreen.value == "console" &&
+            com.tavern.app.console.SettingsState.keepTavernAlive()
+        ) {
+            webView?.pauseRendering()
+        }
     }
 
     /** Switch to the tavern WebView, reusing the existing instance. */
     private fun showWebView(port: Int) {
         com.tavern.app.ApplicationState.tavernPageOpen = true
         tavernWasShown = true
+        // The reader is looking at the reply now, so the row that told them to come back is done.
+        com.tavern.app.service.GenerationNotice.clear(this)
         // Check WebView availability
         try { android.webkit.WebView(this) } catch (e: Exception) {
             AppToast.show(this, "未检测到 Android System WebView，无法加载核心。请从应用商店安装或启用 WebView。", Toast.LENGTH_LONG)
@@ -1492,20 +1391,17 @@ class MainActivity : ComponentActivity() {
         bindWebView(wv)
         // Reload when the port changed, on first load, or after a WebView
         // rendering setting changed while the existing instance stayed alive.
+        // The performance factor is pushed live by applyPerformanceProfile, so a
+        // thermal or tier change alone must not reload the page.
         val compatChanged = webView != null && loadedCompatMode != null &&
             loadedCompatMode != com.tavern.app.console.SettingsState.compatModeEnabled()
-        val currentFactor = com.tavern.app.console.SettingsState.currentFactor()
-        val lastPerf = loadedPerfFactor
-        val perfChanged = lastPerf != null &&
-            kotlin.math.abs(lastPerf - currentFactor) > 0.005
         val reloadHash = com.tavern.app.console.SettingsState.tavernReloadHash()
         val chatDomChanged = loadedTavernReloadHash != null && loadedTavernReloadHash != reloadHash
-        if (lastLoadedPort != port || compatChanged || perfChanged || chatDomChanged || pendingTavernReload) {
+        if (lastLoadedPort != port || compatChanged || chatDomChanged || pendingTavernReload) {
             pendingTavernReload = false
             wv.loadTavern(port)
             lastLoadedPort = port
             loadedCompatMode = com.tavern.app.console.SettingsState.compatModeEnabled()
-            loadedPerfFactor = currentFactor
             loadedTavernReloadHash = reloadHash
         }
         wv.resumeRendering()
@@ -1530,10 +1426,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Visibility, not focus. A window in split screen or a floating one is visible while the
+     * activity is paused, so this pair is what "the reader can see this screen" means.
+     */
+    override fun onStart() {
+        super.onStart()
+        com.tavern.app.ApplicationState.appVisible = true
+    }
+
+    override fun onStop() {
+        com.tavern.app.ApplicationState.appVisible = false
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         activeInstance = this
         com.tavern.app.ApplicationState.appInForeground = true
+        // The notice exists to bring the reader back; once they are back it is a stale row saying
+        // something they can already see.
+        com.tavern.app.service.GenerationNotice.clear(this)
         applyCurrentSystemBarMode()
         webView?.applyPerformanceProfile()
         if (composeScreen.value == "startup" &&
@@ -1542,6 +1455,7 @@ class MainActivity : ComponentActivity() {
         ) {
             resolveInitialScreen()
         } else if (composeScreen.value == "console") {
+            if (!com.tavern.app.console.GenerationState.busy()) pauseTavernIfHidden()
             recoverNodeFromConsole()
         }
     }
@@ -1576,6 +1490,8 @@ class MainActivity : ComponentActivity() {
         if (activeInstance === this) activeInstance = null
         webView?.destroy()
         webView = null
+        com.tavern.app.console.GenerationState.reset()
+        com.tavern.app.service.GenerationNotice.cancelScheduled()
         keepAliveMonitor.cancel()
         super.onDestroy()
     }

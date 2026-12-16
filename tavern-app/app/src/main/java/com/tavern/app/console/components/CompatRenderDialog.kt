@@ -57,7 +57,7 @@ fun CompatRenderDialog(
         Surface(
             shape = AppPanelShape,
             color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.fillMaxWidth(0.92f),
+            modifier = Modifier.fillMaxWidth(0.92f).dialogEnter(),
         ) {
             Column(modifier = Modifier.padding(horizontal = AppSpacing.xl, vertical = AppSpacing.xl)) {
                 Text(

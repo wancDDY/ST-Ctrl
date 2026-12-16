@@ -53,38 +53,8 @@
     },
     {
       "path": "src/endpoints/chats.js",
-      "old": "            await trySaveChat(chatData, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups);",
-      "new": "            await trySaveChat(chatData, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups);            if (globalThis.STCTRL_MEMORY) {\n                void globalThis.STCTRL_MEMORY\n                    .syncFromRequest(request, chatData)\n                    .catch(() => { });\n            }"
-    },
-    {
-      "path": "src/endpoints/chats.js",
-      "old": "            await trySaveChat(chatData, chatFilePath, request.body.force, handle, String(id), request.user.directories.backups);",
-      "new": "            await trySaveChat(chatData, chatFilePath, request.body.force, handle, String(id), request.user.directories.backups);            if (globalThis.STCTRL_MEMORY) {\n                void globalThis.STCTRL_MEMORY\n                    .syncFromRequest(request, chatData)\n                    .catch(() => { });\n            }"
-    },
-    {
-      "path": "src/endpoints/chats.js",
-      "old": "        return response.send(getChatData(chatFilePath));",
-      "new": "        const stctrlChatData = getChatData(chatFilePath);\n        // A read is not authoritative: getChatData answers [] for a missing or unreadable\n        // file, and syncing that empty list retired every stored message of the chat.\n        if (globalThis.STCTRL_MEMORY && Array.isArray(stctrlChatData) && stctrlChatData.length > 0) {\n            void globalThis.STCTRL_MEMORY\n                .syncFromRequest(request, stctrlChatData, { readOnly: true })\n                .catch(() => { });\n        }\n        return response.send(stctrlChatData);"
-    },
-    {
-      "path": "src/endpoints/chats.js",
-      "old": "    return response.send(getChatData(chatFilePath));",
-      "new": "    const stctrlChatData = getChatData(chatFilePath);\n    if (globalThis.STCTRL_MEMORY && Array.isArray(stctrlChatData) && stctrlChatData.length > 0) {\n        void globalThis.STCTRL_MEMORY\n            .syncFromRequest(request, stctrlChatData, { readOnly: true })\n            .catch(() => { });\n    }\n    return response.send(stctrlChatData);"
-    },
-    {
-      "path": "src/endpoints/chats.js",
-      "old": "router.post('/delete', validateAvatarUrlMiddleware, function (request, response) {",
-      "new": "router.post('/delete', validateAvatarUrlMiddleware, async function (request, response) {"
-    },
-    {
-      "path": "src/endpoints/chats.js",
-      "old": "router.post('/group/delete', (request, response) => {",
-      "new": "router.post('/group/delete', async (request, response) => {"
-    },
-    {
-      "path": "src/endpoints/chats.js",
       "old": "        if (tryDeleteFile(chatFilePath)) {\r\n            return response.send({ ok: true });",
-      "new": "        const stctrlScope = {\r\n            fileName: (request.body && (request.body.chatfile || request.body.file_name)) || '',\r\n            avatarUrl: (request.body && request.body.avatar_url) || '',\r\n        };\r\n        if (tryDeleteFile(chatFilePath)) {\r\n            if (globalThis.STCTRL_MEMORY?.deleteChatFromRequest) {\r\n                await globalThis.STCTRL_MEMORY\r\n                    .deleteChatFromRequest(request, stctrlScope)\r\n                    .catch(() => { });\r\n            }\r\n            return response.send({ ok: true });"
+      "new": "        const stctrlScope = {\r\n            fileName: (request.body && (request.body.chatfile || request.body.file_name)) || '',\r\n            avatarUrl: (request.body && request.body.avatar_url) || '',\r\n            groupId: (request.body && request.body.id) || '',\r\n        };\r\n        if (tryDeleteFile(chatFilePath)) {\r\n            if (globalThis.STCTRL_MEMORY?.deleteChatFromRequest) {\r\n                void globalThis.STCTRL_MEMORY\r\n                    .deleteChatFromRequest(request, stctrlScope)\r\n                    .catch(() => { });\r\n            }\r\n            return response.send({ ok: true });"
     },
     {
       "path": "src/endpoints/chats.js",

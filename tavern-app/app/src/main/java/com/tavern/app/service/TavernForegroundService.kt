@@ -25,6 +25,9 @@ class TavernForegroundService : Service() {
         const val ACTION_HIDE = "com.stctrl.mobile.HIDE_SERVICE"
         const val ACTION_OPEN = "com.stctrl.mobile.OPEN_APP"
         const val ACTION_ENTER_CONSOLE = "com.stctrl.mobile.ENTER_CONSOLE"
+
+        /** Opens the tavern page rather than the console; the reply notice uses it. */
+        const val ACTION_ENTER_TAVERN = "com.stctrl.mobile.ENTER_TAVERN"
         const val ACTION_STOP_NODE = "com.stctrl.mobile.STOP_NODE"
     }
 
@@ -33,6 +36,7 @@ class TavernForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         NodeState.initAsPrimary(this)
+        NodeState.seedPort(com.tavern.app.console.SettingsState.nodePort())
         // Lives with the service rather than a screen: the reports arrive while the reader is
         // chatting, with no log page open.
         com.tavern.app.log.CacheTraceTailer.start(scope, this)
@@ -61,7 +65,7 @@ class TavernForegroundService : Service() {
             ACTION_HIDE -> stopForeground(STOP_FOREGROUND_REMOVE)
             ACTION_OPEN -> {
                 val openIntent = Intent(this, MainActivity::class.java).apply {
-                    action = "com.stctrl.mobile.ENTER_TAVERN"
+                    action = ACTION_ENTER_TAVERN
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 startActivity(openIntent)
@@ -199,7 +203,10 @@ class TavernForegroundService : Service() {
     }
 
     private fun buildNotification() = NotificationCompat.Builder(this, TavernApplication.CHANNEL_ID)
-        .setSmallIcon(R.drawable.ic_notification)
+        // The service is the app sitting in the background, so it carries the app's own mark. The
+        // reply notice carries the cup instead: two notices that share one glyph are told apart by
+        // nothing but their text, which is not what a reader scans for.
+        .setSmallIcon(R.drawable.ic_notification_service)
         .setContentTitle(getString(R.string.notification_running))
         .setContentText("127.0.0.1:${NodeState.port.value}")
         .setOngoing(true)

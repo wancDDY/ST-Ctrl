@@ -7,30 +7,59 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 /**
- * Cards unpacked from an archive, written into [dest] as one file each.
+ * Paths inside an archive that never hold something the shelf stores.
  *
- * Only png and json entries are taken: an archive shared between users routinely
- * carries previews, readme files and macOS resource forks, and treating those as
- * cards would report failures for files nobody meant to import. Entries are
- * flattened because cards often sit in a subfolder, and two folders can hold
- * cards with the same file name.
+ * A backup of the core carries chats, vectors, backgrounds and the settings file next to the
+ * cards; copying those out is both wasted work and, before the path decided the kind, a long list
+ * of files reported as unreadable cards.
  */
-internal fun unpackCardArchive(zip: File, dest: File, maxEntries: Int = 400): List<File> {
+private fun isArchiveNoise(path: String): Boolean {
+    val flat = path.replace('\\', '/').lowercase()
+    val leaf = flat.substringAfterLast('/')
+    if (leaf == "settings.json" || leaf == "backup.json" || leaf == "secrets.json") return true
+    return listOf(
+        "/chats/", "/group chats/", "/backups/", "/vectors/", "/assets/", "/backgrounds/",
+        "/themes/", "/quickreplies/", "/extensions/", "/groups/",
+    ).any { flat.contains(it) }
+}
+
+internal data class ArchiveFile(val file: File, val path: String)
+
+/**
+ * Unpacks a card archive, keeping the path each entry came in under.
+ *
+ * A backup of the whole core holds characters, world books and presets side by side, and the
+ * folder an entry sits in is the only reliable statement of what it is: a json under `worlds/`
+ * is a world book whatever its fields look like. Flattening the archive to leaf names throws that
+ * away, and an entire backup then arrives as character cards.
+ */
+internal fun unpackCardArchive(
+    zip: File,
+    dest: File,
+    maxFiles: Int = 5000,
+    maxScan: Int = 200_000,
+    maxTotalBytes: Long = 2L * 1024 * 1024 * 1024,
+): List<ArchiveFile> {
     if (!dest.exists() && !dest.mkdirs()) return emptyList()
     val perFileLimit = 64L * 1024 * 1024
-    val unpacked = mutableListOf<File>()
+    val unpacked = mutableListOf<ArchiveFile>()
+    var totalBytes = 0L
     runCatching {
         ZipInputStream(zip.inputStream().buffered()).use { stream ->
             var entry = stream.nextEntry
-            var seen = 0
-            while (entry != null && seen < maxEntries) {
-                seen++
+            var scanned = 0
+            var written = 0L
+            // The budget counts what is kept, not what is walked: a backup carries thousands of
+            // chat files, and counting those stopped the unpack before it reached the cards.
+            while (entry != null && scanned < maxScan && unpacked.size < maxFiles) {
+                scanned++
                 val name = entry.name
                 val leaf = name.substringAfterLast('/')
                 val extension = leaf.substringAfterLast('.', "").lowercase()
                 val isCard = !entry.isDirectory
                     && !name.startsWith("__MACOSX/")
                     && !leaf.startsWith(".")
+                    && !isArchiveNoise(name)
                     && (extension == "png" || extension == "json")
                 if (isCard) {
                     // Keep the name the archive shows: the result list has to name a
@@ -50,7 +79,17 @@ internal fun unpackCardArchive(zip: File, dest: File, maxEntries: Int = 400): Li
                     }
                     // An entry that runs past the limit is not a card; drop the stub
                     // rather than import half a file.
-                    if (written > perFileLimit) target.delete() else unpacked.add(target)
+                    if (written > perFileLimit) {
+                        target.delete()
+                    } else {
+                        totalBytes += written
+                        if (totalBytes > maxTotalBytes) {
+                            target.delete()
+                            entry = stream.nextEntry
+                            continue
+                        }
+                        unpacked.add(ArchiveFile(target, name))
+                    }
                 }
                 entry = stream.nextEntry
             }
@@ -86,12 +125,21 @@ internal data class BatchImportReport(val lines: List<ImportLine>) {
 internal fun importCardsIntoLibrary(
     ctx: Context,
     files: List<File>,
+    kindOf: (File) -> String? = { null },
     onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    // Checked between files, never inside one: a card is written whole or not at all, and a
+    // hundred-megabyte archive makes minutes of waiting with no way out.
+    shouldContinue: () -> Boolean = { true },
 ): BatchImportReport {
     val lines = ArrayList<ImportLine>(files.size)
-    files.forEachIndexed { index, file ->
-        onProgress(index, files.size)
-        lines += when (val outcome = importCardIntoLibrary(ctx, file, null, "")) {
+    // One read of the library for the whole batch: routing each file from disk re-parsed every
+    // card already in it, which is why a large archive looked like a hang.
+    val library = File(libraryRoot(ctx), "cards")
+    val index = buildLibraryIndex(library)
+    for ((position, file) in files.withIndex()) {
+        if (!shouldContinue()) break
+        onProgress(position, files.size)
+        lines += when (val outcome = importCardIntoLibraryAt(library, file, null, "", kindOf(file), index)) {
             is ImportOutcome.Ok -> ImportLine(
                 fileName = file.name,
                 folder = outcome.entryName,
@@ -113,7 +161,7 @@ internal fun importCardsIntoLibrary(
             )
         }
     }
-    onProgress(files.size, files.size)
+    onProgress(lines.size, files.size)
     return BatchImportReport(lines)
 }
 
@@ -163,6 +211,47 @@ internal fun exportCardsToZip(card: LibraryCard, out: File): Int {
             version.file.inputStream().use { input -> input.copyTo(zip) }
             zip.closeEntry()
             written++
+        }
+    }
+    return written
+}
+
+/**
+ * Several folders in one archive, one directory per folder.
+ *
+ * The entry rules are the single-folder ones; only the prefix is added. A flat archive of sixty
+ * cards would lose which version belonged to whom the moment two names matched.
+ */
+internal fun exportCardsToZip(cards: List<LibraryCard>, out: File): Int {
+    var written = 0
+    val folders = mutableSetOf<String>()
+    ZipOutputStream(out.outputStream().buffered()).use { zip ->
+        for (card in cards) {
+            val base = archiveEntryName(card.name).ifBlank { "card" }
+            var folder = base
+            var folderIndex = 2
+            while (!folders.add(folder.lowercase())) {
+                folder = "$base ($folderIndex)"
+                folderIndex++
+            }
+            val used = mutableSetOf<String>()
+            for (version in card.versions) {
+                if (!version.file.isFile) continue
+                val extension = if (version.format == "json") "json" else "png"
+                val entryBase = archiveEntryName(
+                    card.name + if (version.version.isBlank()) "" else " " + version.version
+                )
+                var entryName = "$folder/$entryBase.$extension"
+                var index = 2
+                while (!used.add(entryName.lowercase())) {
+                    entryName = "$folder/$entryBase ($index).$extension"
+                    index++
+                }
+                zip.putNextEntry(ZipEntry(entryName))
+                version.file.inputStream().use { input -> input.copyTo(zip) }
+                zip.closeEntry()
+                written++
+            }
         }
     }
     return written

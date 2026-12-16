@@ -9,36 +9,22 @@ class PeriodicUpdateCheckerTest {
 
     @Test
     fun pendingUpdatesDiscardInstalledVersions() {
-        val pending = PeriodicUpdateChecker.PendingUpdates(
-            appVersion = "2.0.0",
-            coreVersion = "1.18.0",
-        )
+        val pending = PeriodicUpdateChecker.PendingUpdates(appVersion = "2.0.0")
 
-        val validated = pending.validated(
-            currentAppVersion = "2.0.0",
-            currentCoreVersion = "1.18.0",
-        )
+        val validated = pending.validated(currentAppVersion = "2.0.0")
 
         assertFalse(validated.hasUpdate)
         assertEquals(null, validated.appVersion)
-        assertEquals(null, validated.coreVersion)
     }
 
     @Test
     fun pendingUpdatesKeepOnlyNewerVersions() {
-        val pending = PeriodicUpdateChecker.PendingUpdates(
-            appVersion = "2.0.1",
-            coreVersion = "1.18.0",
-        )
+        val pending = PeriodicUpdateChecker.PendingUpdates(appVersion = "2.0.1")
 
-        val validated = pending.validated(
-            currentAppVersion = "2.0.0",
-            currentCoreVersion = "1.18.0",
-        )
+        val validated = pending.validated(currentAppVersion = "2.0.0")
 
         assertTrue(validated.hasUpdate)
         assertEquals("2.0.1", validated.appVersion)
-        assertEquals(null, validated.coreVersion)
     }
 
     /**
@@ -50,22 +36,13 @@ class PeriodicUpdateCheckerTest {
     fun releaseNotesFollowTheirVersion() {
         val pending = PeriodicUpdateChecker.PendingUpdates(
             appVersion = "2.0.1",
-            coreVersion = "1.18.0",
             appChangelog = "app notes",
-            coreChangelog = "core notes",
         )
 
-        val stillPending = pending.validated(
-            currentAppVersion = "2.0.0",
-            currentCoreVersion = "1.18.0",
-        )
+        val stillPending = pending.validated(currentAppVersion = "2.0.0")
         assertEquals("app notes", stillPending.appChangelog)
-        assertEquals(null, stillPending.coreChangelog)
 
-        val installed = pending.validated(
-            currentAppVersion = "2.0.1",
-            currentCoreVersion = "1.18.0",
-        )
+        val installed = pending.validated(currentAppVersion = "2.0.1")
         assertEquals(null, installed.appVersion)
         assertEquals(null, installed.appChangelog)
     }

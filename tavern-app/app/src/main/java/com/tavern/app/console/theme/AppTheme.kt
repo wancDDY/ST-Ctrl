@@ -36,6 +36,7 @@ fun AppTheme(
     MaterialTheme(colorScheme = scheme, typography = FluentTypography, shapes = FluentShapes) {
         CompositionLocalProvider(
             LocalAppColors provides appColors,
+            LocalLogPalette provides if (darkTheme) DarkLogPalette else LightLogPalette,
             LocalFluentMotion provides FluentMotionSpec(),
             // MaterialTheme does not publish a content colour; without this an icon that omits
             // its tint falls back to black and disappears on dark pages.
@@ -118,7 +119,9 @@ private fun colorSchemeFor(dark: Boolean): ColorScheme = if (dark) darkColorSche
     secondaryContainer = FluentColors.DarkSecondaryContainer,
     onSecondaryContainer = FluentColors.DarkOnSecondaryContainer,
     error = FluentColors.DarkError,
-    onError = Color.White,
+    // The dark error is a pale red, so the label on it has to be dark ink; white
+    // landed at 2:1 and the button text disappeared into the fill.
+    onError = FluentColors.DarkOnError,
     errorContainer = FluentColors.DarkErrorContainer,
     onErrorContainer = FluentColors.DarkOnErrorContainer,
     background = FluentColors.DarkBackground,

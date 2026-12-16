@@ -1,7 +1,9 @@
 package com.tavern.app.console
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +33,7 @@ object MemoryScanState {
     // Not tied to a composable's scope: leaving the screen is not a reason to abandon indexing
     // the reader asked for.
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var job: Job? = null
 
     val busy: Boolean get() = _running.value != null
 
@@ -43,9 +46,12 @@ object MemoryScanState {
         if (_running.value != null) return
         _running.value = Running("正在收录旧聊天")
         _result.value = null
-        worker.launch {
+        job = worker.launch {
             val text = try {
                 run { text -> _running.value = Running(text) }
+            } catch (cancelled: CancellationException) {
+                // The reader ended it; the result sentence is already set by cancel().
+                throw cancelled
             } catch (exception: Exception) {
                 "收录失败：${exception.message ?: "未知错误"}"
             } finally {
@@ -53,5 +59,16 @@ object MemoryScanState {
             }
             _result.value = text
         }
+    }
+
+    /**
+     * Ends the run the reader no longer wants. The paging is suspend-based, so it unwinds at the
+     * next call rather than finishing the chats it had queued.
+     */
+    fun cancel() {
+        job?.cancel()
+        job = null
+        _running.value = null
+        _result.value = "已停止收录"
     }
 }

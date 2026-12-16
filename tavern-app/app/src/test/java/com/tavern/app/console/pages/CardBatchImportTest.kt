@@ -46,8 +46,8 @@ class CardBatchImportTest {
         try {
             val cards = unpackCardArchive(zip, dest)
             assertEquals(2, cards.size)
-            assertEquals(setOf("png", "json"), cards.map { it.extension }.toSet())
-            assertTrue(cards.all { it.isFile && it.length() > 0 })
+            assertEquals(setOf("png", "json"), cards.map { it.file.extension }.toSet())
+            assertTrue(cards.all { it.file.isFile && it.file.length() > 0 })
         } finally {
             zip.delete()
             dest.deleteRecursively()
@@ -66,7 +66,7 @@ class CardBatchImportTest {
         try {
             val cards = unpackCardArchive(zip, dest)
             assertEquals(2, cards.size)
-            assertEquals(setOf("one", "two"), cards.map { it.readText() }.toSet())
+            assertEquals(setOf("one", "two"), cards.map { it.file.readText() }.toSet())
         } finally {
             zip.delete()
             dest.deleteRecursively()

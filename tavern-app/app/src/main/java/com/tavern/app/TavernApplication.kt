@@ -125,6 +125,9 @@ class TavernApplication : Application() {
     }
 
     private fun createNotificationChannel() {
+        // Separate channel so the reader can mute the reply notice without muting the row that
+        // says the server is running.
+        com.tavern.app.service.GenerationNotice.createChannels(this)
         val channel = NotificationChannel(
             CHANNEL_ID,
             getString(R.string.notification_channel_name),

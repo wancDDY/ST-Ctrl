@@ -100,4 +100,48 @@ class ReleaseNotesTest {
         )!!
         assertEquals(listOf("这一条很长， 折成了两行。"), parsed.sections[0].items)
     }
+
+    @Test
+    fun versionHeadingWithThreeHashesEndsTheRelease() {
+        // Some bodies keep the previous release under "### v2.1.0" instead of "## v2.1.0".
+        val parsed = ReleaseNotes.parse(
+            body(
+                "### 版本与更新",
+                "- 这一条属于本版。",
+                "",
+                "### v2.1.0",
+                "- 这一条属于上一版。",
+            ),
+        )!!
+        assertEquals(1, parsed.sections.size)
+        assertEquals(listOf("这一条属于本版。"), parsed.sections[0].items)
+    }
+
+    @Test
+    fun olderReleaseTableIsNotGluedOntoTheLastBlock() {
+        val parsed = ReleaseNotes.parse(
+            body(
+                "### 角色记忆",
+                "- 记忆按聊天保存。",
+                "",
+                "### 旧版本",
+                "| 版本 | 内容 |",
+                "|---|---|",
+                "| v1.0.2 | 修复局域网 |",
+            ),
+        )!!
+        assertEquals(1, parsed.sections.size)
+        assertTrue(parsed.sections[0].items.none { it.contains("|") })
+    }
+
+    @Test
+    fun emphasisMarkersAreNotShownToTheReader() {
+        val parsed = ReleaseNotes.parse(
+            body(
+                "### 板块",
+                "- **重点**的一条。",
+            ),
+        )!!
+        assertEquals(listOf("重点的一条。"), parsed.sections[0].items)
+    }
 }

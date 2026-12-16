@@ -5,6 +5,13 @@ import android.content.Context
 
 @SuppressLint("StaticFieldLeak")
 object ApplicationState {
+    /**
+     * The Application context, set once in `TavernApplication.onCreate`.
+     *
+     * Callers are preference writers reached from code that has no context of its own. An
+     * Activity must never be assigned here: this object lives as long as the process, so the
+     * reference would keep a destroyed screen and its WebView reachable.
+     */
     @Volatile
     var ctx: Context? = null
 
@@ -36,4 +43,16 @@ object ApplicationState {
      */
     @Volatile
     var appInForeground: Boolean = false
+
+    /**
+     * Whether any of this app's screens is on the display at all.
+     *
+     * Distinct from [appInForeground], which follows focus: a window in split screen or a floating
+     * one stays visible while the reader taps something behind it, and Android pauses the activity
+     * without stopping it. Anything that asks "can the reader see this" has to use this one;
+     * [appInForeground] answers "is this the app being used", which is what starting a foreground
+     * service depends on.
+     */
+    @Volatile
+    var appVisible: Boolean = false
 }

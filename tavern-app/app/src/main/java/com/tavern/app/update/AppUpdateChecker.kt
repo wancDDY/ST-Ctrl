@@ -3,8 +3,6 @@ package com.tavern.app.update
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 
 object AppUpdateChecker {
 
@@ -15,26 +13,23 @@ object AppUpdateChecker {
         val changelog: String
     )
 
-    // GitHub API: gives real asset names so the direct APK link always matches
-    // whatever the release assets are actually called.
-    private const val API_URL =
-        "https://api.github.com/repos/wancDDY/ST-Ctrl/releases?per_page=20"
-
-    // Fallback feed (no auth, no rate limit) used when the API is unavailable.
-    private const val ATOM_URL =
-        "https://github.com/wancDDY/ST-Ctrl/releases.atom"
-
     // Cached version list
     private var cachedReleases: List<AppRelease>? = null
 
-    suspend fun listAllVersions(context: android.content.Context? = null): Result<List<AppRelease>> =
+    suspend fun listAllVersions(
+        context: android.content.Context? = null,
+        force: Boolean = false,
+    ): Result<List<AppRelease>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 try {
-                    parseFromApi()
-                } catch (e: Exception) {
-                    // API failed (rate limit / network) — fall back to the atom feed.
-                    parseFromAtom()
+                    parseFromApi(ReleaseFeedClient.apiJson(force))
+                } catch (e: ReleaseFeedClient.RateLimited) {
+                    // The core list and this list share the same feed; what was parsed before
+                    // still describes the releases, so a spent quota only costs freshness.
+                    cachedReleases ?: throw e
+                } catch (_: Exception) {
+                    parseFromAtom(ReleaseFeedClient.atomXml(force))
                 }
             }.onSuccess { releases ->
                 context?.let { ReleaseNotesCache.remember(it, releases) }
@@ -43,8 +38,8 @@ object AppUpdateChecker {
 
     fun getCachedReleases(): List<AppRelease>? = cachedReleases
 
-    suspend fun check(context: android.content.Context? = null): Result<AppRelease> {
-        return listAllVersions(context).map {
+    suspend fun check(context: android.content.Context? = null, force: Boolean = false): Result<AppRelease> {
+        return listAllVersions(context, force).map {
             it.maxWithOrNull { left, right ->
                 VersionComparator.compare(left.version, right.version)
             } ?: throw Exception("未找到应用发布版本")
@@ -53,12 +48,11 @@ object AppUpdateChecker {
 
     suspend fun refreshReleases(context: android.content.Context? = null): Result<List<AppRelease>> {
         cachedReleases = null
-        return listAllVersions(context)
+        return listAllVersions(context, force = true)
     }
 
     // GitHub API (primary)
-    private fun parseFromApi(): List<AppRelease> {
-        val json = httpGet(API_URL)
+    private fun parseFromApi(json: String): List<AppRelease> {
         val arr = org.json.JSONArray(json)
         val list = mutableListOf<AppRelease>()
         for (i in 0 until arr.length()) {
@@ -105,8 +99,7 @@ object AppUpdateChecker {
     }
 
     // Atom feed (fallback)
-    private fun parseFromAtom(): List<AppRelease> {
-        val body = httpGet(ATOM_URL)
+    private fun parseFromAtom(body: String): List<AppRelease> {
         val entryRegex = Regex("<entry>.*?</entry>", RegexOption.DOT_MATCHES_ALL)
         val releases = entryRegex.findAll(body).mapNotNull { match ->
             val entry = match.value
@@ -170,20 +163,5 @@ object AppUpdateChecker {
             .replace("&apos;", "'")
             .replace("&nbsp;", " ")
             .replace("&amp;", "&")
-    }
-
-    private fun httpGet(url: String): String {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        connection.setRequestProperty("Accept", "application/vnd.github+json")
-        connection.setRequestProperty("User-Agent", "ST-Ctrl/1.0")
-        connection.connectTimeout = 10_000
-        connection.readTimeout = 10_000
-        try {
-            val responseCode = connection.responseCode
-            if (responseCode != HttpURLConnection.HTTP_OK) throw Exception("HTTP $responseCode")
-            return connection.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            connection.disconnect()
-        }
     }
 }

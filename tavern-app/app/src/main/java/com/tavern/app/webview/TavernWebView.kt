@@ -42,7 +42,6 @@ class TavernWebView(context: Context) : WebView(context) {
     var lastFailedUrl: String? = null
         private set
     @Volatile private var cssInjected = false
-    @Volatile private var optimizationsInjected = false
     @Volatile private var requestCompatMode = false
     private var lastLoadCompatMode: Boolean? = null
     private var loadGeneration = 0
@@ -75,9 +74,13 @@ class TavernWebView(context: Context) : WebView(context) {
         isVerticalScrollBarEnabled = false
         isHorizontalScrollBarEnabled = false
         overScrollMode = View.OVER_SCROLL_NEVER
-        // Enable WebView debugging so injected polyfill console.logs reach
-        // logcat (debug builds; harmless in release when stripped by proguard).
-        android.webkit.WebView.setWebContentsDebuggingEnabled(true)
+        // WebView remote debugging is a live inspection surface, not a log switch: it opens a
+        // devtools socket that adb can attach to and read the page through. Useful on the debug
+        // build, which is how the renderer is measured; on release it would hand the same socket
+        // to anyone holding the phone with USB debugging on.
+        if (com.tavern.app.BuildConfig.DEBUG) {
+            android.webkit.WebView.setWebContentsDebuggingEnabled(true)
+        }
         settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -112,12 +115,45 @@ class TavernWebView(context: Context) : WebView(context) {
 
         addJavascriptInterface(WebViewBridge(context), "AndroidBridge")
 
+        // Links out of the tavern are mostly documentation: three dozen of them in the interface
+        // carry target="_blank". Left to the default, the request opened in this view, the page it
+        // landed on had no history behind it, and the way back was a page that could not be
+        // closed. Forcing them into the same window lets the override below hand them off.
+        settings.setSupportMultipleWindows(false)
+
         webViewClient = object : WebViewClient() {
+            /**
+             * Anything not served by this device leaves for the browser.
+             *
+             * The tavern's own help links point at the upstream documentation; opening that inside
+             * the app leaves the reader on a page with nothing to go back to.
+             */
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val target = request?.url ?: return false
+                val scheme = target.scheme?.lowercase().orEmpty()
+                if (scheme != "http" && scheme != "https") return false
+                val host = target.host?.lowercase().orEmpty()
+                val local = host == "127.0.0.1" || host == "localhost" || host == "10.0.2.2"
+                if (local) return false
+                runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, target)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+                return true
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
 
                 cssInjected = false
-                optimizationsInjected = false
+                // A reload drops the page that reported a reply, so its end event never arrives.
+                com.tavern.app.console.GenerationState.reset()
+                com.tavern.app.service.GenerationNotice.cancelScheduled()
             }
 
             // Inject compat polyfill into HTML before any scripts load
@@ -268,7 +304,6 @@ class TavernWebView(context: Context) : WebView(context) {
                     }
                     com.tavern.app.log.TavernLog.page("主页加载完成 $url")
                     injectCSS()
-                    injectOptimizations()
                     injectTimerThrottle()
                     applyPerformanceProfile()
                     onPageLoaded?.invoke()
@@ -553,18 +588,6 @@ class TavernWebView(context: Context) : WebView(context) {
             evaluateJavascript(js, null)
         } catch (e: Exception) {
             android.util.Log.w("TavernWebView", "Failed to inject mobile JS: ${e.message}")
-        }
-    }
-
-    private fun injectOptimizations() {
-        if (optimizationsInjected) return
-        optimizationsInjected = true
-        try {
-            val js = context.assets.open("tavern-optimization-inject.js")
-                .bufferedReader().use { it.readText() }
-            evaluateJavascript(js, null)
-        } catch (e: Exception) {
-            android.util.Log.w("TavernWebView", "Failed to inject tavern optimizations: ${e.message}")
         }
     }
 

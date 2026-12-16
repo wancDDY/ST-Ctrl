@@ -191,6 +191,9 @@ object AssetExtractor {
         // is a full unpack per core revision, which is a rare event, not a per-launch one.
         Log.i(TAG, "Extraction complete: $count entries ($kept kept)")
         BootTrace.log(context, "unpacked $count entries")
+        // The count stops moving once the archive runs out, and the checks below read a deep
+        // package tree, so the caption would otherwise sit on the last entry while work goes on.
+        onPhase?.invoke("正在校验核心文件…")
 
         // A zip that lost a runtime package still unpacks without an error; the failure only
         // shows up when the server starts. Checking here turns it into an extraction error the
@@ -201,6 +204,7 @@ object AssetExtractor {
 
         // Record what was unpacked last, so an interrupted run is repeated on the next start
         // instead of looking like a finished upgrade.
+        onPhase?.invoke("正在写入版本记录…")
         val bundledVersion = readBundledVersion(context)
         File(context.filesDir, VERSION_FILE).writeText(bundledVersion)
         File(context.filesDir, REVISION_FILE).writeText(

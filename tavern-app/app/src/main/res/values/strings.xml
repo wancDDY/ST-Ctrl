@@ -3,4 +3,9 @@
     <string name="notification_channel_name">ST Ctrl 服务</string>
     <string name="notification_channel_desc">ST Ctrl 后台运行状态</string>
     <string name="notification_running">ST Ctrl 运行中</string>
+    <string name="generation_channel_vibrate">回复完成（震动）</string>
+    <string name="generation_channel_desc">酒馆不在屏幕上时，一条回复结束会提醒一次</string>
+    <string name="generation_notice_done">回复完成</string>
+    <string name="generation_notice_failed">生成失败</string>
+    <string name="generation_notice_floor">第 %1$d 层：%2$s</string>
 </resources>

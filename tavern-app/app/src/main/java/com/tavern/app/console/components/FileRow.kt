@@ -1,10 +1,7 @@
 package com.tavern.app.console.components
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -31,11 +28,9 @@ import com.tavern.app.console.theme.AppAlpha
 import com.tavern.app.console.theme.AppDimens
 import com.tavern.app.console.theme.AppRadius
 import com.tavern.app.console.theme.AppSpacing
-import com.tavern.app.console.theme.PressHighlightIndication
-import com.tavern.app.console.theme.pressHighlightIndication
 import com.tavern.app.console.theme.LocalAppColors
+import com.tavern.app.console.theme.rowPressable
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FileRow(
     item: FileItem,
@@ -73,13 +68,12 @@ fun FileRow(
             .then(if (isSelected) Modifier.background(accent.copy(alpha = AppAlpha.hairline), RoundedCornerShape(AppRadius.sm)) else Modifier)
             .then(if (isHighlighted) Modifier.background(highlightBg, RoundedCornerShape(AppRadius.sm)) else Modifier)
             .then(if (isHighlighted) Modifier.border(2.dp, highlightBorder, RoundedCornerShape(AppRadius.sm)) else Modifier)
-            .combinedClickable(
-                // A long press also draws a selection band, and a ripple disc under it gives
-                // the row two shapes at once. The fill is the shape of the band.
-                interactionSource = remember { MutableInteractionSource() },
-                indication = pressHighlightIndication(PressHighlightIndication.ROW_ALPHA),
+            // Full-strength row feedback for the whole row; the band is a state marker inside it,
+            // not the row's own container, so the feedback is not clipped to the band's radius.
+            // Content alone shrinks on press: scaling the row would drag the band with it.
+            .rowPressable(
+                                onLongClick = onLongClick,
                 onClick = onClick,
-                onLongClick = onLongClick
             ),
         color = Color.Transparent
     ) {
@@ -94,8 +88,16 @@ fun FileRow(
             }
             if (!selectMode && FileManager.isImage(item.extension)) {
                 // Image files show a thumbnail (the shared-element transition source)
+                //
+                // The request is remembered per file: rebuilt in composition, every row that
+                // redraws — a selection, a highlight, a scroll that brings it back — handed the
+                // loader a new request and sent it back through its cache lookup.
+                val ctx = LocalContext.current
+                val thumbnail = remember(item.file) {
+                    ImageRequest.Builder(ctx).data(item.file).crossfade(true).build()
+                }
                 AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current).data(item.file).crossfade(true).build(),
+                    model = thumbnail,
                     contentDescription = item.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.size(34.dp).clip(RoundedCornerShape(AppRadius.sm))
@@ -112,7 +114,6 @@ fun FileRow(
                 }
             }
             if (!selectMode) {
-                TrailingChevron()
             }
         }
     }

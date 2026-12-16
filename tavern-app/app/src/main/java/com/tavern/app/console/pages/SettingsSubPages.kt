@@ -1,5 +1,6 @@
 package com.tavern.app.console.pages
 
+import com.tavern.app.console.components.AppAlertDialog
 import com.tavern.app.console.components.ExpandChevron
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -34,7 +35,6 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Warning
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,7 +43,6 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,7 +72,6 @@ import com.tavern.app.console.components.DialogDismissButton
 import com.tavern.app.console.components.ListRow
 import com.tavern.app.console.components.PageTopBar
 import com.tavern.app.console.components.SoftActionButton
-import com.tavern.app.console.components.TrailingChevron
 import com.tavern.app.console.components.appRadioButtonColors
 import com.tavern.app.console.components.appTextFieldColors
 import com.tavern.app.console.components.AppSwitch
@@ -87,10 +85,7 @@ import com.tavern.app.console.theme.LocalAppColors
 import com.tavern.app.console.theme.LocalFluentMotion
 import com.tavern.app.console.theme.enterExpand
 import com.tavern.app.console.theme.exitShrink
-import com.tavern.app.update.TavernCoreCapabilities
 import com.tavern.app.util.AppToast
-import com.tavern.app.util.AssetExtractor
-import com.tavern.app.util.JsonUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -170,7 +165,13 @@ fun SettingsAccessScreen(onBack: () -> Unit) {
                         clipboard.setPrimaryClip(ClipData.newPlainText("核心地址", "http://127.0.0.1:$port"))
                         AppToast.show(ctx, "已复制地址", Toast.LENGTH_SHORT)
                     }) {
-                        Icon(Icons.Outlined.ContentCopy, null, tint = accent, modifier = Modifier.size(AppDimens.iconMd))
+                        Icon(
+                            Icons.Outlined.ContentCopy,
+                            // Two copy buttons sit on this page; the label has to say which address.
+                            "复制本机地址",
+                            tint = accent,
+                            modifier = Modifier.size(AppDimens.iconMd)
+                        )
                     }
                 }
                 Spacer(Modifier.height(AppSpacing.md))
@@ -235,7 +236,12 @@ fun SettingsAccessScreen(onBack: () -> Unit) {
                                 clipboard.setPrimaryClip(ClipData.newPlainText("核心地址", lanUrl))
                                 AppToast.show(ctx, "已复制地址", Toast.LENGTH_SHORT)
                             }) {
-                                Icon(Icons.Outlined.ContentCopy, null, tint = accent, modifier = Modifier.size(AppDimens.iconMd))
+                                Icon(
+                                    Icons.Outlined.ContentCopy,
+                                    "复制局域网地址",
+                                    tint = accent,
+                                    modifier = Modifier.size(AppDimens.iconMd)
+                                )
                             }
                         }
                         Spacer(Modifier.height(AppSpacing.md))
@@ -256,7 +262,12 @@ fun SettingsAccessScreen(onBack: () -> Unit) {
                                     AppToast.show(ctx, "Token 已刷新", Toast.LENGTH_SHORT)
                                 }
                             }) {
-                                Icon(Icons.Outlined.Refresh, null, tint = accent, modifier = Modifier.size(AppDimens.iconMd))
+                                Icon(
+                                    Icons.Outlined.Refresh,
+                                    "刷新令牌",
+                                    tint = accent,
+                                    modifier = Modifier.size(AppDimens.iconMd)
+                                )
                             }
                         }
                         Text("在电脑浏览器中打开该地址，输入上方 Token 访问核心。", style = MaterialTheme.typography.labelSmall, color = muted.copy(alpha = AppAlpha.onSurfaceSecondary), modifier = Modifier.padding(top = AppSpacing.sm))
@@ -334,26 +345,6 @@ fun SettingsOptimizeScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
     val accent = LocalAppColors.current.accent
     val muted = MaterialTheme.colorScheme.onBackground.copy(alpha = AppAlpha.onSurfaceTertiary)
-    var coreVersion by remember { mutableStateOf("") }
-
-    LaunchedEffect(Unit) {
-        coreVersion = withContext(Dispatchers.IO) {
-            val packageVersion = JsonUtil.readVersion(
-                java.io.File(AssetExtractor.getCoreDir(ctx), "package.json"),
-                "",
-            )
-            if (packageVersion.isNotBlank()) {
-                packageVersion
-            } else {
-                java.io.File(ctx.filesDir, "core_version.txt")
-                    .takeIf { it.exists() }
-                    ?.readText()
-                    ?.trim()
-                    .orEmpty()
-            }
-        }
-    }
-
     var compatOn by remember { mutableStateOf(SettingsState.compatModeEnabled()) }
     var chatVirtOn by remember { mutableStateOf(SettingsState.tavernChatVirtualEnabled()) }
     var charImportOn by remember { mutableStateOf(SettingsState.tavernCharImportEnabled()) }
@@ -381,26 +372,19 @@ fun SettingsOptimizeScreen(onBack: () -> Unit) {
             )
             }
             TavernOptGroup(
-                title = "长聊天",
-                summary = "历史消息渐进渲染与接近顶部自动加载"
+                title = "聊天渲染",
+                summary = "长聊天的渲染方式"
             ) {
             TavernOptRow(
-                title = "长对话渐进渲染与自动加载",
-                summary = "长聊天按需渲染，接近顶部时加载更早消息",
-                details = "长聊天打开时先渲染最近的消息，其余随滚动补上。滚动到顶部会继续加载更早的消息，顺序以及头像、昵称、时间都与原版一致。关闭后恢复核心原有的加载方式。",
+                title = "长聊天渐进式渲染",
+                summary = if (chatVirtOn) "楼层先排好，内容逐条补上" else "一次画出全部楼层",
+                details = "打开聊天时先为每一层留出位置，屏幕附近的几层直接显示正文，其余在空闲时逐层填上，滚到哪填到哪。楼层从第一帧起就是全长，滚动条不跳。关闭后一次画出全部楼层，长聊天打开与关闭会停顿。",
                 checked = chatVirtOn,
                 onCheckedChange = {
                     chatVirtOn = it
                     SettingsState.setTavernChatVirtual(ctx, it)
                     AppToast.show(ctx, "重新进入核心后生效", Toast.LENGTH_SHORT)
                 },
-                enabled = TavernCoreCapabilities.supports(
-                    TavernCoreCapabilities.Feature.LONG_CHAT,
-                    coreVersion
-                ),
-                disabledReason = TavernCoreCapabilities.disabledReason(
-                    TavernCoreCapabilities.Feature.LONG_CHAT
-                )
             )
             }
             TavernOptGroup(
@@ -417,13 +401,6 @@ fun SettingsOptimizeScreen(onBack: () -> Unit) {
                     SettingsState.setTavernCharImport(ctx, it)
                     AppToast.show(ctx, "重启核心服务后生效", Toast.LENGTH_SHORT)
                 },
-                enabled = TavernCoreCapabilities.supports(
-                    TavernCoreCapabilities.Feature.CHARACTER_IMPORT,
-                    coreVersion
-                ),
-                disabledReason = TavernCoreCapabilities.disabledReason(
-                    TavernCoreCapabilities.Feature.CHARACTER_IMPORT
-                )
             )
             TavernOptRow(
                 title = "后台冻结页面",
@@ -438,7 +415,7 @@ fun SettingsOptimizeScreen(onBack: () -> Unit) {
             TavernOptRow(
                 title = "低性能自动降载",
                 summary = "低性能档下减少动画和轮询负载",
-                details = "低性能档位会关闭界面过渡动画，并降低页面自动刷新的频率，减轻旧机型上的卡顿。它只影响界面表现，不改动消息内容、网络请求或扩展逻辑；退出低性能档位后自动恢复。",
+                details = "低性能档位会关闭界面过渡动画，并降低页面自动刷新的频率，减轻旧机型上的卡顿。它只影响界面表现，不改动消息内容和扩展逻辑；退出低性能档位后自动恢复。",
                 checked = perfAnimOn,
                 onCheckedChange = {
                     perfAnimOn = it
@@ -582,12 +559,10 @@ fun SettingsPerfScreen(onBack: () -> Unit) {
 // and the disclaimer last.
 private const val ABOUT_TECH_LINES =
     "Kotlin、Jetpack Compose、Node.js JNI、WebView\n" +
-        "智能体运行时 pi 1.4.0 按 MIT 分发（Copyright 2025 Mario Zechner）。\n" +
         "随包字体 Rajdhani 按 SIL Open Font License 1.1 分发。"
 
 private const val ABOUT_DISCLAIMER_LINES =
-    "本项目仅用于个人学习、技术研究交流。\n" +
-        "项目基于 AGPL-3.0 开源协议分发，请遵守对应开源许可证要求。\n" +
+    "项目基于 AGPL-3.0 开源协议分发，请遵守对应开源许可证要求。\n" +
         "请勿用于非法用途，使用产生的一切后果由使用者自行承担。\n" +
         "本应用与第三方 AI API 交互产生的费用、内容及合规问题，由使用者自行承担。"
 
@@ -639,8 +614,9 @@ fun SettingsAboutScreen(onBack: () -> Unit) {
             }
             // The identity opens the list in full rather than folded: the paragraphs
             // are what the page is read for, and hiding them behind a tap also hid
-            // where the repository entries below belong. No author line: who wrote it
-            // belongs to the licence chain's NOTICE, which ships with the package.
+            // where the repository entries below belong. The modification notice is the
+            // licence's requirement, so it sits here rather than only in NOTICE: a reader
+            // has to be able to see that this is a modified work without opening a file.
             AboutBlock(
                 icon = Icons.Outlined.Info,
                 title = "应用信息"
@@ -654,11 +630,8 @@ fun SettingsAboutScreen(onBack: () -> Unit) {
                 AboutParagraph(
                     "SillyTavern 是开源项目，版权归其原始作者及社区贡献者所有。"
                 )
-                // The agent runtime is a packaged third-party build, so its licence travels
-                // with the app rather than only inside the core package.
                 AboutParagraph(
-                    "智能体运行时基于 pi（@earendil-works/pi-coding-agent 1.4.0，MIT，"
-                        + "Copyright 2025 Mario Zechner），随本应用做了深度定制。"
+                    "本应用是 SillyTavern 的修改版，修改自 2026-06-04 起；改动的文件与说明见随包的 NOTICE。"
                 )
             }
             ListRow(
@@ -769,14 +742,13 @@ private fun AboutLicenceEntry() {
         title = "开源许可",
         subtitle = "AGPL-3.0、MIT、第三方组件",
         onClick = { open = true },
-        trailing = { TrailingChevron() }
     )
 
     if (!open) return
 
     val selected = picked
     if (selected == null) {
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { open = false },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = AppPanelShape,
@@ -788,8 +760,8 @@ private fun AboutLicenceEntry() {
                             icon = Icons.Outlined.Description,
                             title = item.label,
                             subtitle = item.summary,
+                            horizontalPadding = 0.dp,
                             onClick = { picked = item },
-                            trailing = { TrailingChevron() }
                         )
                     }
                 }
@@ -808,7 +780,7 @@ private fun AboutLicenceEntry() {
                 }.getOrDefault("")
             }
         }
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { picked = null; open = false },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = AppPanelShape,
@@ -855,7 +827,7 @@ private fun CopyLinkButton(url: String) {
         },
         modifier = Modifier.size(AppDimens.controlHeightCompact)
     ) {
-        Icon(Icons.Outlined.ContentCopy, null, tint = muted, modifier = Modifier.size(AppDimens.iconSm))
+        Icon(Icons.Outlined.ContentCopy, "复制链接", tint = muted, modifier = Modifier.size(AppDimens.iconSm))
     }
 }
 
@@ -991,3 +963,27 @@ private fun TavernOptGroup(
     }
 }
 
+/**
+ * Opens this app's notification settings.
+ *
+ * The page only reports the permission; it is granted and withdrawn on a system page, and this is
+ * the way there. A build that does not answer it falls back to the app's own details page rather
+ * than leaving the tap unanswered.
+ */
+fun openNotificationSettings(context: Context) {
+    try {
+        context.startActivity(
+            Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+        )
+    } catch (_: Exception) {
+        try {
+            context.startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}")
+                )
+            )
+        } catch (_: Exception) {}
+    }
+}

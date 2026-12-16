@@ -89,7 +89,10 @@ class GhostHintTest {
         assertTrue(ghostHint(enabled = false, takeover = true).endsWith("需先开启「用模型整理」。"))
         val on = ghostHint(enabled = true, takeover = true)
         assertFalse(on.contains("需先开启"))
-        assertTrue(on.endsWith("未记录的内容不会发送。"))
+        // The hidden range stops at the archive, so the line names that bound instead of the old
+        // "what was not recorded is not sent", which stopped being true once blocks bound it.
+        assertTrue(on.endsWith("只隐藏已整理的整段。"))
+        assertFalse(on.contains("未记录的内容"))
     }
 }
 
@@ -170,6 +173,7 @@ class MemoryErrorShortTest {
         assertEquals("返回内容无法解析", memoryErrorShort("unparsable reply: unexpected end of input"))
         assertEquals("返回内容为空", memoryErrorShort("empty completion"))
         assertEquals("响应超时", memoryErrorShort("request timed out after 120000ms"))
+        assertEquals("响应超时", memoryErrorShort("等了 45 秒模型没有回应，已取消这次整理。"))
         assertEquals("密钥无效", memoryErrorShort("HTTP 401 unauthorized"))
         assertEquals("服务限流", memoryErrorShort("HTTP 429 rate limited"))
         assertEquals("服务拒绝请求", memoryErrorShort("HTTP 400 bad request"))
@@ -177,7 +181,24 @@ class MemoryErrorShortTest {
 
     @Test
     fun aFailureWithNoStatusIsNotInvented() {
-        assertEquals("原因见「诊断」页", memoryErrorShort("something odd happened"))
+        assertEquals("整理未完成", memoryErrorShort("something odd happened"))
         assertEquals("", memoryErrorShort("   "))
+    }
+}
+
+class MemoryRefusalTest {
+
+    @Test
+    fun eachRefusalNamesItsOwnWayOut() {
+        assertEquals("整理需要调用模型：打开设置里的「用模型整理」", refusalText("local_only", ""))
+        assertEquals("另一个聊天正在整理，稍后再试", refusalText("busy", ""))
+        assertEquals("这个聊天已关闭记忆", refusalText("disabled", ""))
+        assertEquals("记忆来自更新的应用版本，这个版本无法整理", refusalText("schema-too-new", ""))
+    }
+
+    @Test
+    fun anUnknownRefusalKeepsWhateverTheServiceSaid() {
+        assertEquals("整理没有开始：disk full", refusalText("internal", "disk full"))
+        assertEquals("整理没有开始", refusalText("internal", ""))
     }
 }

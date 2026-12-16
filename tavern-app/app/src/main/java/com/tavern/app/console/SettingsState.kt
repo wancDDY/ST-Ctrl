@@ -28,8 +28,10 @@ object SettingsState {
     private const val KEY_LAN_CUSTOM_TOKEN = "lan_custom_token"
     private const val KEY_BACKUP_LOCATION = "backup_location"
     private const val KEY_BACKUP_TREE_URI = "backup_tree_uri"
+    private const val KEY_BACKUP_TREE_LIST = "backup_tree_list"
     private const val KEY_TAVERN_CHAT_VIRTUAL = "tavern_chat_virtual"
     private const val KEY_TAVERN_CHAR_IMPORT = "tavern_char_import"
+    private const val KEY_NOTIFY_GENERATION = "notify_generation_end"
     private const val KEY_TAVERN_PAUSE_RENDER = "tavern_pause_render"
     private const val KEY_TAVERN_PERF_ANIM = "tavern_perf_anim"
     private const val KEY_TAVERN_LONG_MEMORY = "tavern_long_memory"
@@ -40,6 +42,9 @@ object SettingsState {
     private const val KEY_TAVERN_CHAT_MEMORY_PENDING = "tavern_chat_memory_pending_threshold"
     private const val KEY_TAVERN_CHAT_MEMORY_AGENT = "tavern_chat_memory_agent"
     private const val KEY_TAVERN_CHAT_MEMORY_BUDGET = "tavern_chat_memory_budget"
+    private const val KEY_TAVERN_CHAT_MEMORY_KEEP = "tavern_chat_memory_keep"
+    private const val KEY_TAVERN_CHAT_MEMORY_BLOCK = "tavern_chat_memory_block"
+    private const val KEY_TAVERN_CHAT_MEMORY_INJECT_USER = "tavern_chat_memory_inject_user"
     private const val KEY_TAVERN_OPTS_SIGNATURE = "tavern_opts_signature"
     private const val KEY_SAMPLING_OVERRIDE = "sampling_override"
     private const val KEY_LAST_VERSION_NOTICE_CODE = "last_version_notice_code"
@@ -53,6 +58,13 @@ object SettingsState {
      * that arrives pre-clamped and reads back as something else.
      */
     internal const val MEMORY_BUDGET_MAX = 8000
+    /** Floors kept visible when old floors are hidden: below five there is no scene to speak from. */
+    internal const val MEMORY_KEEP_MIN = 5
+    internal const val MEMORY_KEEP_MAX = 500
+    /** Floors per summary row. A block is the unit the reader counts in, so it is the unit the
+     *  archive is cut in; ten is the smallest stretch that still reads as a scene. */
+    internal const val MEMORY_BLOCK_MIN = 10
+    internal const val MEMORY_BLOCK_MAX = 200
 
     /**
      * The values the memory page offers. Zero is the engine's own sizing — a share of the prompt
@@ -80,6 +92,7 @@ object SettingsState {
         _nodePort = prefs.getInt(KEY_NODE_PORT, DEFAULT_NODE_PORT).coerceIn(1024, 65535)
         _tavernChatVirtual = prefs.getBoolean(KEY_TAVERN_CHAT_VIRTUAL, true)
         _tavernCharImport = prefs.getBoolean(KEY_TAVERN_CHAR_IMPORT, true)
+        _notifyGenerationEnd = prefs.getBoolean(KEY_NOTIFY_GENERATION, true)
         _tavernPauseRender = prefs.getBoolean(KEY_TAVERN_PAUSE_RENDER, true)
         _tavernPerfAnim = prefs.getBoolean(KEY_TAVERN_PERF_ANIM, true)
         if (!prefs.getBoolean(KEY_LONG_MEMORY_DEFAULT_OFF, false)) {
@@ -105,6 +118,9 @@ object SettingsState {
         _tavernChatMemoryAgent = prefs.getBoolean(KEY_TAVERN_CHAT_MEMORY_AGENT, false)
         _tavernChatMemoryBudget = prefs.getInt(KEY_TAVERN_CHAT_MEMORY_BUDGET, 0)
             .coerceIn(0, MEMORY_BUDGET_MAX)
+        _tavernChatMemoryKeep = prefs.getInt(KEY_TAVERN_CHAT_MEMORY_KEEP, 40)
+        _tavernChatMemoryBlock = prefs.getInt(KEY_TAVERN_CHAT_MEMORY_BLOCK, 50)
+        _tavernChatMemoryInjectUser = prefs.getBoolean(KEY_TAVERN_CHAT_MEMORY_INJECT_USER, false)
         // A flag switched before this launch may still be waiting for its restart.
         refreshCoreRestartPending(context)
     }
@@ -124,6 +140,15 @@ object SettingsState {
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_TAVERN_CHAR_IMPORT, on).apply()
         writeTavernServerOpts(ctx, java.io.File(ctx.filesDir, "core"))
+    }
+
+    private var _notifyGenerationEnd = true
+    fun notifyGenerationEnd(): Boolean = _notifyGenerationEnd
+
+    fun setNotifyGenerationEnd(ctx: Context, on: Boolean) {
+        _notifyGenerationEnd = on
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_NOTIFY_GENERATION, on).apply()
     }
 
     private var _tavernPauseRender = true
@@ -156,10 +181,6 @@ object SettingsState {
     private var _tavernChatMemoryGhost = false
 
     /**
-     * Hiding turns the memory already covers from the prompt. The core reads it once per start,
-     * so unlike the memory switch itself this one waits for a restart.
-     */
-    /**
      * Whether the note about a pass stopping short has been shown.
      *
      * It explains the numbers on every chat, not one chat's state, so it is kept for the install
@@ -174,6 +195,53 @@ object SettingsState {
             .edit().putBoolean(KEY_MEMORY_PROGRESS_NOTE, true).apply()
     }
 
+    private var _tavernChatMemoryKeep = 40
+    private var _tavernChatMemoryBlock = 50
+    private var _tavernChatMemoryInjectUser = false
+
+    /**
+     * How many floors stay visible when old floors are hidden. The rest are written into the chat
+     * as system messages, which is what the tavern itself skips when it builds a request — the
+     * same mechanism the hide-floor extensions use, so a chat looks and behaves the same whether
+     * it was hidden by us or by one of them.
+     */
+    fun chatMemoryKeepFloors(): Int = _tavernChatMemoryKeep
+    fun setChatMemoryKeepFloors(ctx: Context, floors: Int) {
+        _tavernChatMemoryKeep = floors.coerceIn(MEMORY_KEEP_MIN, MEMORY_KEEP_MAX)
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_TAVERN_CHAT_MEMORY_KEEP, _tavernChatMemoryKeep).apply()
+        writeTavernServerOpts(ctx, java.io.File(ctx.filesDir, "core"))
+    }
+
+    /**
+     * How many floors one summary row covers. The consolidation pass stops at the end of a whole
+     * block, so the rows the reader sees line up with the chat: floors 1-50, 51-100.
+     */
+    fun chatMemoryBlockFloors(): Int = _tavernChatMemoryBlock
+    fun setChatMemoryBlockFloors(ctx: Context, floors: Int) {
+        _tavernChatMemoryBlock = floors.coerceIn(MEMORY_BLOCK_MIN, MEMORY_BLOCK_MAX)
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_TAVERN_CHAT_MEMORY_BLOCK, _tavernChatMemoryBlock).apply()
+        writeTavernServerOpts(ctx, java.io.File(ctx.filesDir, "core"))
+    }
+
+    /**
+     * Whether the memory block goes inside the reader's own message instead of its own system turn.
+     * Off by default: a separate system message is what the tavern's own summary does and what the
+     * memory extensions do, and it keeps the block from being read as the reader's words.
+     */
+    fun chatMemoryInjectUser(): Boolean = _tavernChatMemoryInjectUser
+    fun setChatMemoryInjectUser(ctx: Context, on: Boolean) {
+        _tavernChatMemoryInjectUser = on
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_TAVERN_CHAT_MEMORY_INJECT_USER, on).apply()
+        writeTavernServerOpts(ctx, java.io.File(ctx.filesDir, "core"))
+    }
+
+    /**
+     * Hiding turns the memory already covers from the prompt. The core reads it once per start,
+     * so unlike the memory switch itself this one waits for a restart.
+     */
     fun chatMemoryGhostEnabled(): Boolean = _tavernChatMemoryGhost
     fun setChatMemoryGhost(ctx: Context, on: Boolean) {
         _tavernChatMemoryGhost = on
@@ -218,10 +286,6 @@ object SettingsState {
     private var _tavernChatMemoryPending = 0
 
     /**
-     * Whether the console may run a memory pass on its own. Every pass is at least one model call,
-     * so this is the reader's decision, not a default the feature takes for itself.
-     */
-    /**
      * How many unconsolidated floors a chat may accumulate before an unattended pass runs. Zero
      * means never; the reader picks the number because each pass is a paid model call and only
      * they know how much their own backlog is worth.
@@ -233,6 +297,10 @@ object SettingsState {
             .edit().putInt(KEY_TAVERN_CHAT_MEMORY_PENDING, _tavernChatMemoryPending).apply()
     }
 
+    /**
+     * Whether the console may run a memory pass on its own. Every pass is at least one model call,
+     * so this is the reader's decision, not a default the feature takes for itself.
+     */
     fun chatMemoryAutoRun(): Boolean = _tavernChatMemoryAuto
     fun setChatMemoryAutoRun(ctx: Context, on: Boolean) {
         _tavernChatMemoryAuto = on
@@ -307,6 +375,14 @@ object SettingsState {
                 // to anyone reading the file without the clamp in front of it.
                 val memoryBudget = prefs.getInt(KEY_TAVERN_CHAT_MEMORY_BUDGET, 0)
                 if (memoryBudget > 0) put("chatMemoryBudget", memoryBudget)
+                // The floors kept visible when old ones are hidden. The engine uses it as the
+                // guard band for its own strip, so the two never disagree about what stays.
+                put("chatMemoryKeep", prefs.getInt(KEY_TAVERN_CHAT_MEMORY_KEEP, 40))
+                put("chatMemoryBlock", prefs.getInt(KEY_TAVERN_CHAT_MEMORY_BLOCK, 50))
+                put(
+                    "chatMemoryInjectUser",
+                    if (prefs.getBoolean(KEY_TAVERN_CHAT_MEMORY_INJECT_USER, false)) 1 else 0,
+                )
                 // Vectors for recall. Written here, not only handed to the core's environment at
                 // start-up, because the engine reads this file per call: switching between the
                 // bundled model and a service then takes effect on the next reply instead of
@@ -448,17 +524,6 @@ object SettingsState {
     }
 
     /**
-     * The app-side settings that make up "my setup": theme, port, the tavern
-     * switches and the auto-backup schedule. They travel inside the backup archive
-     * so a restore also puts the app back the way it was.
-     *
-     * Device-specific grants and engine-derived switches are left out on purpose: the
-     * backup folder URI is granted per install and cannot be transplanted, and compat
-     * rendering answers what this phone's WebView can render, so restoring a backup made
-     * before it was turned on must not silently turn it off again. The LAN token is a
-     * secret and follows [includeSecrets], the same opt-in the tavern's `secrets.json` uses.
-     */
-    /**
      * The memory switches a backup carries, read from the stored preferences.
      *
      * Pure and in one place because the two sides have to agree: a key added to the export but not
@@ -501,6 +566,17 @@ object SettingsState {
         return out
     }
 
+    /**
+     * The app-side settings that make up "my setup": theme, port, the tavern
+     * switches and the auto-backup schedule. They travel inside the backup archive
+     * so a restore also puts the app back the way it was.
+     *
+     * Device-specific grants and engine-derived switches are left out on purpose: the
+     * backup folder URI is granted per install and cannot be transplanted, and compat
+     * rendering answers what this phone's WebView can render, so restoring a backup made
+     * before it was turned on must not silently turn it off again. The LAN token is a
+     * secret and follows [includeSecrets], the same opt-in the tavern's `secrets.json` uses.
+     */
     fun exportBackupSettings(context: Context, includeSecrets: Boolean): org.json.JSONObject {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return org.json.JSONObject().apply {
@@ -516,10 +592,6 @@ object SettingsState {
             memoryBackupFields(prefs.all).forEach { (key, value) -> put(key, value) }
             put("long_memory_default_off", prefs.getBoolean(KEY_LONG_MEMORY_DEFAULT_OFF, false))
             put("node_port", _nodePort)
-            // Absent means "follow the system", which is a state worth keeping absent.
-            if (prefs.contains(ThemeState.KEY_DARK_MODE)) {
-                put(ThemeState.KEY_DARK_MODE, prefs.getBoolean(ThemeState.KEY_DARK_MODE, false))
-            }
             put(AutoBackupWorker.KEY_ENABLED, prefs.getBoolean(AutoBackupWorker.KEY_ENABLED, true))
             put(AutoBackupWorker.KEY_INTERVAL, prefs.getInt(AutoBackupWorker.KEY_INTERVAL, 3))
             put(AutoBackupWorker.KEY_MAX_KEEP, prefs.getInt(AutoBackupWorker.KEY_MAX_KEEP, 3))
@@ -623,12 +695,10 @@ object SettingsState {
         if (settings.has("lan_keep")) {
             editor.putBoolean(KEY_LAN_KEEP, settings.optBoolean("lan_keep", false))
         }
-        if (settings.has(ThemeState.KEY_DARK_MODE)) {
-            editor.putBoolean(
-                ThemeState.KEY_DARK_MODE,
-                settings.optBoolean(ThemeState.KEY_DARK_MODE, false)
-            )
-        }
+        // "dark_mode" is ignored even when an older archive carries it. Light or dark describes
+        // this screen, not the data being restored: a backup taken before the reader switched to
+        // dark would flip the app back on the next launch, which reads as the restore breaking
+        // something it never touched.
         if (settings.has("lan_custom_token")) {
             editor.putString(KEY_LAN_CUSTOM_TOKEN, settings.optString("lan_custom_token", ""))
         }
@@ -903,5 +973,41 @@ object SettingsState {
     fun setBackupTreeUri(ctx: Context, value: String) {
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putString(KEY_BACKUP_TREE_URI, value).apply()
+    }
+
+    /**
+     * Folders the reader has granted, in the order they were added.
+     *
+     * The active folder is still the single tree uri above; this list is what other granted
+     * folders can be switched back to without walking the picker again.
+     */
+    fun backupTreeLocations(ctx: Context): List<Pair<String, String>> {
+        val raw = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_BACKUP_TREE_LIST, "") ?: ""
+        return runCatching {
+            val array = org.json.JSONArray(raw)
+            (0 until array.length()).mapNotNull { index ->
+                val row = array.optJSONObject(index) ?: return@mapNotNull null
+                val uri = row.optString("uri")
+                if (uri.isBlank()) null else uri to row.optString("name")
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun rememberBackupTree(ctx: Context, uri: String, name: String) {
+        saveBackupTrees(ctx, backupTreeLocations(ctx).filterNot { it.first == uri } + (uri to name))
+    }
+
+    fun forgetBackupTree(ctx: Context, uri: String) {
+        saveBackupTrees(ctx, backupTreeLocations(ctx).filterNot { it.first == uri })
+    }
+
+    private fun saveBackupTrees(ctx: Context, rows: List<Pair<String, String>>) {
+        val array = org.json.JSONArray()
+        rows.forEach { (uri, name) ->
+            array.put(org.json.JSONObject().put("uri", uri).put("name", name))
+        }
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_BACKUP_TREE_LIST, array.toString()).apply()
     }
 }

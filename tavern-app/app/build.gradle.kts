@@ -35,10 +35,14 @@ android {
         // files are on disk. Nothing in the shipped package differs; only this line is chosen at
         // build time, and only when asked for.
         applicationId = if (project.hasProperty("betaId")) "com.stctrl.mobile.beta" else "com.stctrl.mobile"
+        // The launcher label only: notifications and in-app copy keep reading app_name, so a test
+        // build is recognisable on the home screen without changing anything the reader sees.
+        manifestPlaceholders["appLabel"] = "ST Ctrl"
+
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "2.1.0"
+        versionCode = 10
+        versionName = "2.2.0"
 
         externalNativeBuild {
             cmake {
@@ -46,6 +50,11 @@ android {
             }
         }
 
+        // The version of the Node runtime that ships as jniLibs/<abi>/libnode.so, with no "v"
+        // prefix. That library is the only source: it is built outside this repo, so the number
+        // cannot be read from anything at run time, and whoever swaps the .so has to change this
+        // line in the same commit. Read out again by the server status page.
+        buildConfigField("String", "NODE_RUNTIME_VERSION", "\"24.20.0\"")
         buildConfigField("String", "MEMORY_MODEL_URL", "\"$memoryModelUrl\"")
     }
 
@@ -55,6 +64,16 @@ android {
     }
 
     buildTypes {
+        // Two variants, two keys, two package names. The debug build can be installed next to the
+        // released one and can never be mistaken for it: its own application id, a "-debug" suffix
+        // on the version name, and the debug keystore instead of release.jks. Release stays the
+        // only thing that is ever published or handed out.
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            signingConfig = signingConfigs.getByName("debug")
+            manifestPlaceholders["appLabel"] = "ST Ctrl Dev"
+        }
         release {
             signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
@@ -97,7 +116,7 @@ android {
             isEnable = true
             isUniversalApk = false
             reset()
-            // Both ABIs ship the self-built Node v24.20.0 libnode.
+            // Both ABIs ship the self-built libnode of the version named in NODE_RUNTIME_VERSION.
             include("arm64-v8a", "armeabi-v7a")
         }
     }
@@ -179,11 +198,11 @@ dependencies {
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 
-    // On-device sentence embeddings for memory recall. Vendored as a local AAR because this
-    // project builds offline: the artifact is only ever fetched once, into libs/, and the build
-    // never reaches the network for it. The model itself is chosen at runtime (bundled for test
-    // builds, downloaded otherwise), so this dependency does not imply the model is in the APK.
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.17.1")
+    // On-device sentence embeddings for memory recall. 1.20 aligned the main native library to
+    // 16 KB but left the JNI bridge at 4 KB; 1.22 has both, which is what Android 15+ checks for
+    // when the system boots with 16 KB pages. Older versions install with a compatibility warning
+    // and can fail to load the model on such a device.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
 
     // Material Icons Extended
     implementation("androidx.compose.material:material-icons-extended")

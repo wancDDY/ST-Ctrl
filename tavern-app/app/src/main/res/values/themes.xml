@@ -2,7 +2,8 @@
     <style name="Theme.TavernApp.Base" parent="android:Theme.Material.NoActionBar">
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
-        <item name="android:windowBackground">#FF0A0A12</item>
+        <!-- Matches FluentColors.DarkBackground: this plate shows before the first frame. -->
+        <item name="android:windowBackground">#FF121418</item>
         <item name="android:windowAnimationStyle">@null</item>
     </style>
     <style name="Theme.TavernApp" parent="Theme.TavernApp.Base" />

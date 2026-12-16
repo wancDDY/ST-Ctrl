@@ -60,10 +60,11 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tavern.app.console.LogTailState
+import com.tavern.app.console.components.ConfirmDialog
 import com.tavern.app.console.components.ConsoleTabRow
 import com.tavern.app.console.components.PageScaffold
 import com.tavern.app.console.theme.AppDimens
@@ -71,24 +72,22 @@ import com.tavern.app.console.theme.AppRadius
 import com.tavern.app.console.theme.AppCardShape
 import com.tavern.app.console.theme.AppSpacing
 import com.tavern.app.console.theme.LocalAppColors
-import com.tavern.app.console.theme.LogColors
+import com.tavern.app.console.theme.LocalLogPalette
+import com.tavern.app.console.theme.LogPalette
 import com.tavern.app.log.TavernLog
 import com.tavern.app.util.AppToast
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
-private fun ansiColorFor(code: String): Color = when (code) {
-    TavernLog.C_RED -> LogColors.Error
-    TavernLog.C_GREEN -> LogColors.Success
-    TavernLog.C_YELLOW -> LogColors.Warning
-    TavernLog.C_BLUE -> LogColors.Info
-    TavernLog.C_MAGENTA -> LogColors.Trace
-    TavernLog.C_CYAN -> LogColors.Debug
-    TavernLog.C_GRAY -> LogColors.Muted
-    else -> LogColors.Default
+private fun ansiColorFor(code: String, palette: LogPalette): Color = when (code) {
+    TavernLog.C_RED -> palette.error
+    TavernLog.C_GREEN -> palette.success
+    TavernLog.C_YELLOW -> palette.warning
+    TavernLog.C_BLUE -> palette.info
+    TavernLog.C_MAGENTA -> palette.trace
+    TavernLog.C_CYAN -> palette.debug
+    TavernLog.C_GRAY -> palette.muted
+    else -> palette.ink
 }
 
 private val AnsiColourCodes = listOf(
@@ -148,7 +147,7 @@ private val LogNoise = listOf(
 // codes is appended as one range: appending it character by character made the
 // rebuild of the whole log the slowest part of a screen that already lays out
 // every line on each update.
-private fun ansiToAnnotated(raw: String): AnnotatedString {
+private fun ansiToAnnotated(raw: String, palette: LogPalette): AnnotatedString {
     if (!raw.contains('\u001b')) return AnnotatedString(raw)
     return buildAnnotatedString {
         var i = 0
@@ -172,7 +171,7 @@ private fun ansiToAnnotated(raw: String): AnnotatedString {
                         i += code.length
                         textStart = i
                         depth++
-                        pushStyle(SpanStyle(color = ansiColorFor(code)))
+                        pushStyle(SpanStyle(color = ansiColorFor(code, palette)))
                     } else {
                         i++
                     }
@@ -186,15 +185,18 @@ private fun ansiToAnnotated(raw: String): AnnotatedString {
 
 // The same lines are rebuilt whenever a poll brings one new one. Parsing every
 // line again on each update is wasted work; the map keeps the most recent tail.
+// The key carries the palette as well as the line: the parsed result is coloured
+// ranges, so a line cached under one theme would keep that theme's ink after a switch.
 private const val ANSI_CACHE_LINES = 2048
-private val ansiCache = object : LinkedHashMap<String, AnnotatedString>(64, 0.75f, true) {
+private data class AnsiKey(val palette: LogPalette, val line: String)
+private val ansiCache = object : LinkedHashMap<AnsiKey, AnnotatedString>(64, 0.75f, true) {
     override fun removeEldestEntry(
-        eldest: MutableMap.MutableEntry<String, AnnotatedString>?,
+        eldest: MutableMap.MutableEntry<AnsiKey, AnnotatedString>?,
     ): Boolean = size > ANSI_CACHE_LINES
 }
 
-private fun cachedAnsi(line: String): AnnotatedString =
-    synchronized(ansiCache) { ansiCache.getOrPut(line) { ansiToAnnotated(line) } }
+private fun cachedAnsi(line: String, palette: LogPalette): AnnotatedString =
+    synchronized(ansiCache) { ansiCache.getOrPut(AnsiKey(palette, line)) { ansiToAnnotated(line, palette) } }
 
 private fun plainText(line: String) = AnsiPattern.replace(line, "")
 
@@ -235,6 +237,7 @@ fun LogScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val entries by TavernLog.entries.collectAsState()
     var source by remember { mutableStateOf(LogSource.SERVER) }
+    var confirmClear by remember { mutableStateOf(false) }
     var follow by remember { mutableStateOf(true) }
     var scale by remember { mutableFloatStateOf(1f) }
     var edgeStep by remember { mutableFloatStateOf(0f) }
@@ -255,18 +258,14 @@ fun LogScreen(onBack: () -> Unit) {
     var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val scrollState = rememberScrollState()
     val selectionColor = LocalAppColors.current.accent.copy(alpha = 0.32f)
+    // The board reads the themed plate and ink rather than the fixed dark palette, so a light page
+    // gets a light board with the same severity scale.
+    val logPalette = LocalLogPalette.current
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            withContext(Dispatchers.IO) {
-                TavernLog.pollServerLog(context)
-                // Reads the shared file, so it belongs on the same background thread as the
-                // server tail instead of the frame that is composing this screen.
-                TavernLog.pollNodeLog()
-            }
-            delay(3000)
-        }
-    }
+    // The tail lives in LogTailState: collecting it is what reads the two files while this screen
+    // is up, and leaving the screen ends the poll instead of parking a loop in a composition.
+    LogTailState.attach(context)
+    LogTailState.tailing.collectAsState()
 
     // Unfolded, which is what the copy action hands over: the screen folds repeats
     // to stay readable, but a copied line should not stand in for the ones it hides.
@@ -290,13 +289,12 @@ fun LogScreen(onBack: () -> Unit) {
     val lines = pinned ?: displayLines
     // One Text for the whole log: a passage has to be a single text node, where a
     // per-line list would stop the drag at the line it started on.
-    val body = remember(lines) {
+    val body = remember(lines, logPalette) {
         buildAnnotatedString {
             lines.forEach {
-                append(cachedAnsi(it))
+                append(cachedAnsi(it, logPalette))
                 append("\n")
             }
-            withStyle(SpanStyle(color = LogColors.Success)) { append("> _") }
         }
     }
 
@@ -406,6 +404,23 @@ fun LogScreen(onBack: () -> Unit) {
         }
     }
 
+    if (confirmClear) {
+        ConfirmDialog(
+            title = "清空日志",
+            // Both channels by name: the internal word for them is jargon on this page, and the
+            // reader needs to know which records go and that what they already copied or exported
+            // stays.
+            message = "应用日志与核心输出日志都会清空，已复制或导出的内容不受影响。",
+            confirmText = "清空",
+            onConfirm = {
+                confirmClear = false
+                TavernLog.clear(context)
+                dropSelection()
+            },
+            onDismiss = { confirmClear = false }
+        )
+    }
+
     PageScaffold(
         title = "运行日志",
         onBack = onBack,
@@ -426,10 +441,7 @@ fun LogScreen(onBack: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            TextButton(onClick = {
-                TavernLog.clear(context)
-                dropSelection()
-            }) {
+            TextButton(onClick = { confirmClear = true }) {
                 Icon(
                     imageVector = Icons.Outlined.ClearAll,
                     contentDescription = null,
@@ -459,7 +471,7 @@ fun LogScreen(onBack: () -> Unit) {
             Spacer(modifier = Modifier.height(AppSpacing.sm))
             Surface(
                 shape = AppCardShape,
-                color = LogColors.Plate,
+                color = logPalette.plate,
                 modifier = Modifier.fillMaxWidth().weight(1f)
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -516,7 +528,7 @@ fun LogScreen(onBack: () -> Unit) {
                             fontSize = (11f * scale).sp,
                             lineHeight = (16f * scale).sp,
                             fontFamily = FontFamily.Monospace,
-                            color = LogColors.Default,
+                            color = logPalette.ink,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .drawBehind {

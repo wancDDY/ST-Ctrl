@@ -83,6 +83,17 @@
 
     /* Native textarea auto-height on Chrome 123+ */
     #send_textarea { field-sizing: content; min-height: 44px; max-height: 50vh; }
+    /* A narrow screen made every panel full-bleed, so a dialog with a few lines of text filled
+       the display and read as a page that could not be left. Keeping a margin around it makes it
+       a dialog again, and the background stays visible. */
+    #right-nav-panel,
+    #character_popup:not([style*="display: none"]),
+    #dialogue_popup:not([style*="display: none"]) {
+        max-width: 90vw !important;
+        max-height: 86vh !important;
+        border-radius: 14px !important;
+        overflow: auto !important;
+    }
 
     /* Mobile fixed body, matching SillyTavern's own mobile styles.
        body is 100dvh; #sheld/#chat flow naturally inside it, and native
@@ -818,6 +829,71 @@
       new MutationObserver(scheduleAttach).observe(document.body, { childList: true, subtree: true });
     })();
 
+    // 5b. Older floors, on demand
+    // Nothing is printed ahead of the reader: an open chat costs one screen, and the rest arrives
+    // when a finger pulls the view up to the top. Each pass is a single batch of the core's own
+    // loader, so every floor is built once, with its text, exactly as upstream builds it.
+    (function() {
+      var loading = false;
+      var lastAt = 0;
+      var misses = 0;
+      var quietUntil = 0;
+
+      function pull(chat) {
+        // The switch is the one place this can be turned off without patching anything.
+        try {
+          if (window.AndroidBridge && AndroidBridge.tavernOpt &&
+              AndroidBridge.tavernOpt('chat_virtual') === '0') return;
+        } catch (e) {}
+        if (loading) return;
+        if (Date.now() < quietUntil) return;
+        if (chat.scrollTop > 120) return;
+        if (chat.scrollHeight <= chat.clientHeight + 40) return;
+        var stop = document.getElementById('mes_stop');
+        if (stop && stop.offsetParent !== null) return;
+        var button = document.getElementById('show_more_messages');
+        if (!button || button.offsetParent === null) return;
+        var now = Date.now();
+        if (now - lastAt < 900) return;
+        lastAt = now;
+        loading = true;
+        var before = chat.querySelectorAll('.mes').length;
+        var done = false;
+        var finish = function() {
+          if (done) return;
+          done = true;
+          loading = false;
+          var after = chat.querySelectorAll('.mes').length;
+          // Two pulls that add nothing mean the top has been reached; asking again on every
+          // scroll event would repeat the same work for as long as the finger rests there.
+          if (after > before) {
+            misses = 0;
+          } else if (++misses >= 2) {
+            quietUntil = Date.now() + 8000;
+            misses = 0;
+          }
+        };
+        var observer = new MutationObserver(function() {
+          if (chat.querySelectorAll('.mes').length > before) finish();
+        });
+        observer.observe(chat, { childList: true, subtree: true });
+        setTimeout(function() { observer.disconnect(); finish(); }, 4000);
+        try { button.click(); } catch (e) {}
+      }
+
+      if (window.__stctrlChatScroll && window.__stctrlChatScroll.subscribe) {
+        var lastTop = null;
+        window.__stctrlChatScroll.subscribe(function(scroll) {
+          if (!scroll) return;
+          var up = lastTop !== null && scroll.top < lastTop - 4;
+          lastTop = scroll.top;
+          if (!up) return;
+          var chat = window.__stctrlChatScroll.getElement();
+          if (chat) pull(chat);
+        });
+      }
+    })();
+
     // 6. Swipe guard + long-press
     (function() {
       // 6a. Swipe guard
@@ -856,30 +932,674 @@
       document.addEventListener('touchmove', function() { clearTimeout(lpTimer); });
     })();
 
-    // 7. Android back-button handler
+    // 6e. Old floors hidden the way the hide-floor extensions do
+    // The switch used to strip floors out of the request at send time, which the reader could not
+    // see and could not undo. This writes is_system on the floors themselves: the tavern skips
+    // them when it builds a request (same as any other hidden floor), they survive a restart, and
+    // turning the switch off puts back exactly the floors this module took — a floor hidden by
+    // another extension keeps its state.
+    (function() {
+      var timer = null;
+      function bridgeOpt(name) {
+        try {
+          return window.AndroidBridge && AndroidBridge.tavernOpt
+            ? AndroidBridge.tavernOpt(name) === '1'
+            : false;
+        } catch (e) { return false; }
+      }
+      function keepFloors() {
+        try {
+          var n = window.AndroidBridge && AndroidBridge.tavernNumber
+            ? AndroidBridge.tavernNumber('chat_memory_keep')
+            : 0;
+          return n > 0 ? n : 40;
+        } catch (e) { return 40; }
+      }
+      /**
+       * Which chat this is: the archive owner, the chat file, and a key that is safe to store
+       * under.
+       *
+       * The owner is the card's file name, never the display name: a character renamed in the
+       * editor keeps the folder it was imported with, and a display name can equal another
+       * character's folder. A group chat is filed under the group's name, read from its
+       * definition. Null means the page cannot say which chat this is, and nothing is hidden or
+       * restored on a guess.
+       */
+      function chatScope(ctx) {
+        try {
+          var id = '';
+          try {
+            id = typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : '';
+          } catch (e) { id = ''; }
+          id = id || ctx.chatId || '';
+          if (!id) return null;
+          var groupId = ctx.selected_group;
+          if (groupId !== undefined && groupId !== null && String(groupId) !== '') {
+            var groups = Array.isArray(ctx.groups) ? ctx.groups : [];
+            for (var g = 0; g < groups.length; g += 1) {
+              var group = groups[g];
+              if (group && group.name && String(group.id) === String(groupId)) {
+                return { id: id, owner: String(group.name), kind: 'group', file: id + '.jsonl' };
+              }
+            }
+            return null;
+          }
+          var character = ctx.characters && ctx.characters[ctx.characterId];
+          if (!character || !character.avatar) return null;
+          var owner = String(character.avatar).replace(/\.[a-z0-9]+$/i, '');
+          if (!owner) return null;
+          return { id: id, owner: owner, kind: 'solo', file: id + '.jsonl' };
+        } catch (e) { return null; }
+      }
+      /**
+       * The floor the archive has reached, or -1. A block is only hidden once the pass has written
+       * a row for it: hidden floors are not sent, so hiding ahead of the archive leaves text the
+       * model never sees and the reader has no replacement for.
+       */
+      function archiveTo(scope) {
+        try {
+          if (!scope || !window.AndroidBridge || !AndroidBridge.tavernArchiveTo) return -1;
+          var to = AndroidBridge.tavernArchiveTo(scope.owner, scope.file);
+          return (typeof to === 'number' && to >= 0) ? to : -1;
+        } catch (e) { return -1; }
+      }
+      // The stored lists are per chat, and the chat is its owner plus its file name: two chats can
+      // carry one name, and one list between them would hide floors in the wrong conversation.
+      function scopeKey(scope) {
+        return scope ? (scope.kind + '.' + scope.owner + '.' + scope.id) : 'unknown';
+      }
+      function storeKey(scope) { return 'stctrl.hidden.' + scopeKey(scope); }
+      // Floors the reader has brought back by hand. The tavern's own show button and any other
+      // extension clear is_system, and hiding them again on the next pass would be the page
+      // fighting the reader. Remembered per chat, so it survives a restart.
+      function shownKey(scope) { return 'stctrl.shown.' + scopeKey(scope); }
+      function readShown(scope) {
+        try {
+          var raw = localStorage.getItem(shownKey(scope));
+          var list = raw ? JSON.parse(raw) : [];
+          return Array.isArray(list) ? list : [];
+        } catch (e) { return []; }
+      }
+      function writeShown(scope, list) {
+        try { localStorage.setItem(shownKey(scope), JSON.stringify(list)); } catch (e) {}
+      }
+      /** Marks a floor as hidden by this module, so memory still reads it. */
+      function markOwned(mes) {
+        mes.extra = mes.extra || {};
+        mes.extra.stctrl_hidden = true;
+      }
+      function unmarkOwned(mes) {
+        if (mes.extra && typeof mes.extra === 'object') delete mes.extra.stctrl_hidden;
+      }
+      /**
+       * Floors this module hid.
+       *
+       * Read from the messages themselves, which is what makes the answer survive a chat renamed
+       * or moved: the marker travels with the floor, while a list stored by chat id does not.
+       */
+      function markedFloors(chat) {
+        var list = [];
+        for (var index = 0; index < chat.length; index += 1) {
+          var row = chat[index];
+          if (row && row.extra && row.extra.stctrl_hidden === true) list.push(index);
+        }
+        return list;
+      }
+      function readOwned(chat, scope) {
+        var list = markedFloors(chat);
+        // A floor whose marker was lost when the page rewrote the message is still listed.
+        try {
+          var raw = localStorage.getItem(storeKey(scope));
+          var stored = raw ? JSON.parse(raw) : [];
+          if (Array.isArray(stored)) {
+            stored.forEach(function (index) {
+              if (list.indexOf(index) < 0) list.push(index);
+            });
+          }
+        } catch (e) {}
+        return list;
+      }
+      function writeOwned(scope, list) {
+        try { localStorage.setItem(storeKey(scope), JSON.stringify(list)); } catch (e) {}
+      }
+      function syncAttr(index, hidden) {
+        try {
+          var el = document.querySelector('.mes[mesid="' + index + '"]');
+          if (el) el.setAttribute('is_system', hidden ? 'true' : 'false');
+        } catch (e) {}
+      }
+      function saveChat() {
+        try {
+          var ctx = SillyTavern.getContext();
+          if (ctx && typeof ctx.saveChatDebounced === 'function') { ctx.saveChatDebounced(); return; }
+        } catch (e) {}
+        try { if (typeof window.saveChatDebounced === 'function') window.saveChatDebounced(); } catch (e) {}
+      }
+      function contextChat() {
+        try {
+          var ctx = SillyTavern.getContext();
+          if (ctx && Array.isArray(ctx.chat)) return ctx;
+        } catch (e) {}
+        return null;
+      }
+      function apply() {
+        timer = null;
+        var ctx = contextChat();
+        if (!ctx) return;
+        var chat = ctx.chat;
+        var scope = chatScope(ctx);
+        // Which chat this is decides whose archive is read and whose stored lists are used. With
+        // no answer, floors this module hid are brought back: leaving them hidden would drop them
+        // from the request with no block standing in for them.
+        if (!scope) {
+          var restored = restoreOwned(chat, markedFloors(chat));
+          if (restored) saveChat();
+          return;
+        }
+        var owned = readOwned(chat, scope);
+        if (!bridgeOpt('chat_memory_ghost')) {
+          if (!owned.length) return;
+          restoreOwned(chat, owned);
+          writeOwned(scope, []);
+          saveChat();
+          return;
+        }
+        var changed = false;
+        var shown = readShown(scope);
+        // A floor that carries the marker but is no longer hidden was brought back by hand.
+        var kept = [];
+        owned.forEach(function(index) {
+          var row = chat[index];
+          if (row && row.is_system === true) {
+            kept.push(index);
+          } else if (shown.indexOf(index) < 0) {
+            shown.push(index);
+            changed = true;
+          }
+        });
+        owned = kept;
+        var cutoff = chat.length - keepFloors();
+        // The archive, not the chat, is what bounds the hidden range. A chat that has just passed
+        // its three hundredth floor but has only one row written must not lose the other four
+        // blocks: they would leave the request with nothing standing in for them.
+        var archived = archiveTo(scope);
+        // No watermark means the archive cannot say which floors it covers. Nothing new is hidden,
+        // and what this module hid earlier is brought back: hidden floors leave the request, and
+        // an unverified range would take them out with nothing in their place.
+        if (archived < 0) {
+          if (restoreOwned(chat, owned)) saveChat();
+          try {
+            window.__stctrlHide = { len: chat.length, keep: keepFloors(), archived: archived, cutoff: 0 };
+          } catch (e) {}
+          return;
+        }
+        if (archived + 1 < cutoff) cutoff = archived + 1;
+        // No rounding here. The watermark is already the last floor a row covers, and a block
+        // boundary is a naming choice for new rows — requiring the hidden range to land on one
+        // meant a chat of eighty-seven floors had forty-seven hideable floors, rounded to none,
+        // and the switch did nothing at all.
+        try {
+          window.__stctrlHide = { len: chat.length, keep: keepFloors(), archived: archived, cutoff: cutoff };
+        } catch (e) {}
+        if (cutoff > 0) {
+          for (var index = 0; index < cutoff; index += 1) {
+            if (shown.indexOf(index) >= 0) continue;
+            var mes = chat[index];
+            if (!mes || mes.is_system === true) continue;
+            mes.is_system = true;
+            markOwned(mes);
+            owned.push(index);
+            syncAttr(index, true);
+            changed = true;
+          }
+        }
+        if (changed) {
+          writeOwned(scope, owned);
+          writeShown(scope, shown);
+          saveChat();
+        }
+      }
+      /**
+       * Un-hides the floors this module hid, and only those.
+       *
+       * Another extension's hidden floors are left alone: is_system alone does not say who set it,
+       * and the marker is the only record of ownership.
+       */
+      function restoreOwned(chat, owned) {
+        var restored = false;
+        owned.forEach(function(index) {
+          var row = chat[index];
+          if (!row || row.is_system !== true) return;
+          row.is_system = false;
+          unmarkOwned(row);
+          syncAttr(index, false);
+          restored = true;
+        });
+        return restored;
+      }
+      function schedule() {
+        if (timer) return;
+        timer = setTimeout(apply, 500);
+      }
+      // The emitter is not on window: the page keeps it on the context object, so a listener
+      // registered against window.eventSource never fired and the switch did nothing at all.
+      var source = null;
+      try {
+        if (typeof SillyTavern !== 'undefined' && SillyTavern.getContext) {
+          source = SillyTavern.getContext().eventSource || null;
+        }
+      } catch (e) {}
+      if (!source || typeof source.on !== 'function') source = window.eventSource;
+      try {
+        if (source && source.on) {
+          source.on('chat_id_changed', schedule);
+          source.on('message_received', schedule);
+          source.on('message_sent', schedule);
+          source.on('chatLoaded', schedule);
+        }
+      } catch (e) {}
+      // A pass that ran before the chat was in place leaves nothing to hide; one retry after the
+      // page settles covers opening a chat from a cold start, when no event fires again.
+      var retries = 0;
+      function run() {
+        apply();
+        var empty = true;
+        try {
+          var c = SillyTavern.getContext();
+          empty = !Array.isArray(c.chat) || c.chat.length === 0;
+        } catch (e) {}
+        if (empty && retries < 6) {
+          retries += 1;
+          setTimeout(run, 900);
+        } else {
+          retries = 0;
+        }
+      }
+      try { window.__stctrlApplyHide = run; } catch (e) {}
+      run();
+    })();
+
+    // 7. Tell the app when a reply is being written. The unattended memory pass waits for this:
+    // one started mid-generation queues a consolidation call in front of the reply being awaited.
+    (function() {
+      function report(value) {
+        try {
+          if (window.AndroidBridge && AndroidBridge.setGenerating) AndroidBridge.setGenerating(value);
+        } catch (e) {}
+      }
+      function chatLength() {
+        try {
+          var c = SillyTavern.getContext().chat;
+          return (c && typeof c.length === 'number') ? c.length : -1;
+        } catch (e) { return -1; }
+      }
+      function send(reason, produced) {
+        try {
+          if (window.AndroidBridge && AndroidBridge.generationFinished) {
+            // The floor the reader counts by is the message index, not the number of messages:
+            // a reply landing on index 166 is the one they call layer 166, and chat.length would
+            // have said 167. It is also the only handle a notification has for naming the reply.
+            var floor = chatLength() - 1;
+            AndroidBridge.generationFinished(reason, !!produced, floor);
+          }
+        } catch (e) {}
+      }
+      // One report per reply. Counting messages is not enough: a continue grows the last message
+      // in place and a regenerate deletes it and writes another, so the count is the same in both
+      // and every such reply would report as empty. The signature of the last message is what
+      // actually moves.
+      var startLen = -1;
+      var startSig = '';
+      var quiet = false;
+      // The page emitted its own end event, which only happens when the stop button was
+      // showing. A fast failure can end before the 800 ms poll ever saw the generating flag,
+      // and it is still a reply the reader is waiting on.
+      var sawEndEvent = false;
+      // Whether a generation is believed to be running, and whether the poll below is already
+      // looping. The page marks generation on <body> for its own use; it is the only signal that
+      // covers every ending, because the end event is only emitted when the stop button was
+      // showing, and a continuation started from inside another flow never shows it.
+      var active = false;
+      var polling = false;
+      // Whether the page ever marked itself as generating during this run. A start that never
+      // reaches that state is a call that was refused before it began — the automatic continuation
+      // after a regenerate does this when nothing is left to continue — and it is not a reply.
+      var sawGenerating = false;
+      function watch() {
+        if (polling) return;
+        polling = true;
+        var idle = 0;
+        var tick = function() {
+          if (!active) { polling = false; return; }
+          // Sampled while it runs, so the growth is recorded even if the chat shrinks before the
+          // end is reported.
+          producedAnything();
+          var generating = true;
+          try { generating = document.body.dataset.generating === 'true'; } catch (e) {}
+          if (generating) sawGenerating = true;
+          // Two consecutive idle checks: the flag drops for a moment between a reply and the
+          // continuation that follows it, and one reading would end the reply early.
+          idle = generating ? 0 : idle + 1;
+          if (idle >= 2) {
+            polling = false;
+            active = false;
+            scheduleEnd('ended');
+            return;
+          }
+          setTimeout(tick, 800);
+        };
+        setTimeout(tick, 800);
+      }
+      var reported = false;
+      // A normal end handed to the app's settle timer; a continuation inside that window cancels
+      // it and keeps this reply's baseline. The timer lives natively because a hidden WebView
+      // throttles page timers, which held the notice back until the app came back to the front.
+      var endPending = false;
+      var pendingAt = 0;
+      var pendingReason = 'ended';
+      var pendingProduced = false;
+      var pendingFloor = 0;
+      function cancelNativeEnd() {
+        try {
+          if (window.AndroidBridge && AndroidBridge.cancelGenerationEnd) {
+            AndroidBridge.cancelGenerationEnd();
+          }
+        } catch (e) {}
+      }
+      function lastSignature() {
+        try {
+          var c = SillyTavern.getContext().chat;
+          if (!c || !c.length) return '';
+          var m = c[c.length - 1];
+          var text = (m && typeof m.mes === 'string') ? m.mes : '';
+          return text.length + '|' + text.slice(-48);
+        } catch (e) { return ''; }
+      }
+      // Whether the chat grew at any point during the generation, not whether it is longer right
+      // now: a regenerate pops the old reply before writing the new one, and the moment between the
+      // two reads as an empty chat.
+      var sawGrowth = false;
+      function producedAnything() {
+        if (startLen < 0) return true;
+        var now = chatLength();
+        if (now > startLen) sawGrowth = true;
+        else if (now === startLen && lastSignature() !== startSig) sawGrowth = true;
+        return sawGrowth;
+      }
+      // A reply that stopped on its own is not a finished one. finishGenerating() writes
+      // gen_finished on the message; the error path never reaches it, so a message that grew but
+      // carries no finish time is a generation that was cut off — a refused request, a dropped
+      // connection, a timeout. The stop button has its own event and is not affected.
+      function endedEarly() {
+        try {
+          var c = SillyTavern.getContext().chat;
+          if (!c || !c.length) return false;
+          var m = c[c.length - 1];
+          return !!m && typeof m.mes === 'string' && m.mes.length > 0 && !m.gen_finished;
+        } catch (e) { return false; }
+      }
+      function conclude(reason) {
+        if (reported) return;
+        reported = true;
+        endPending = false;
+        // Neither of these is a reply ending while the reader is away: a stop means the reader was
+        // on the page to press it, and a quiet pass is not a reply at all.
+        if (quiet || reason === 'stopped') return;
+        var produced = producedAnything();
+        // Nothing ran and nothing was written: the automatic continuation after a regenerate
+        // can land here with neither an end event nor a generating state, and it is not a reply.
+        if (!sawGenerating && !produced && !sawEndEvent) return;
+        if (reason === 'ended' && produced && endedEarly()) reason = 'interrupted';
+        send(reason, produced);
+      }
+      function scheduleEnd(reason) {
+        if (reported || endPending) return;
+        if (quiet || reason === 'stopped') { conclude(reason); return; }
+        var produced = producedAnything();
+        if (!sawGenerating && !produced && !sawEndEvent) { reported = true; return; }
+        if (reason === 'ended' && produced && endedEarly()) reason = 'interrupted';
+        pendingReason = reason;
+        pendingProduced = !!produced;
+        pendingFloor = chatLength() - 1;
+        pendingAt = Date.now();
+        endPending = true;
+        reported = true;
+        try {
+          if (window.AndroidBridge && AndroidBridge.generationEndPending) {
+            AndroidBridge.generationEndPending(pendingReason, pendingProduced, pendingFloor);
+          } else if (window.AndroidBridge && AndroidBridge.generationFinished) {
+            AndroidBridge.generationFinished(pendingReason, pendingProduced, pendingFloor);
+          }
+        } catch (e) {}
+      }
+      function source() {
+        try {
+          if (typeof SillyTavern !== 'undefined' && SillyTavern.getContext) {
+            var s = SillyTavern.getContext().eventSource;
+            if (s && typeof s.on === 'function') return s;
+          }
+        } catch (e) {}
+        return window.eventSource || null;
+      }
+      var tries = 0;
+      function attach() {
+        var s = source();
+        if (!s) {
+          // A slow first load can start the bridge after ten seconds; keep looking while the
+          // page is alive instead of leaving every reply unreported for this page load.
+          tries++;
+          setTimeout(attach, tries < 20 ? 500 : 2000);
+          return;
+        }
+        try {
+          s.on('generation_started', function(type) {
+            // A quiet pass is the memory service asking the model for a summary, not a reply the
+            // reader is waiting for. It takes the same events, so it has to be named and dropped
+            // here or every consolidation would end with a notice about a reply.
+            // A start that arrives while the previous end is still pending is the same reply
+            // carrying on: regenerate is followed by an automatic continuation within a second,
+            // and the chat is mid-swap at that moment — the old reply is gone, the new one is not
+            // written yet. Starting a fresh measurement there reported the reply as empty, and
+            // clearing the timer dropped its notice altogether. Keep the original baseline and
+            // let the last end report once.
+            var isQuiet = (type === 'quiet');
+            var pendingFresh = endPending && (Date.now() - pendingAt) <= 450;
+            if (endPending) {
+              endPending = false;
+              cancelNativeEnd();
+              if (pendingFresh && !quiet && isQuiet) {
+                // A quiet pass is separate from the reply; conclude the reply before switching.
+                try {
+                  if (window.AndroidBridge && AndroidBridge.generationFinished) {
+                    AndroidBridge.generationFinished(pendingReason, pendingProduced, pendingFloor);
+                  }
+                } catch (e) {}
+                pendingFresh = false;
+              }
+            }
+            var continuing = pendingFresh && !quiet && !isQuiet;
+            if (!continuing) {
+              quiet = isQuiet;
+              startLen = chatLength();
+              startSig = lastSignature();
+              sawGrowth = false;
+              sawGenerating = false;
+              sawEndEvent = false;
+            }
+            reported = false;
+            active = true;
+            watch();
+            report(true);
+          });
+          s.on('message_received', function() {
+            // A reply message was written, even when the page is hidden and its poll timer
+            // never sampled the chat. This is also the reliable signal for a regenerate, which
+            // replaces the old reply at the same chat length. The page emits it just after the
+            // end event in a streaming reply, so a pending end is refreshed with the final
+            // result before the app's settle timer fires.
+            sawGrowth = true;
+            if (endPending && !pendingProduced) {
+              pendingProduced = true;
+              if (pendingReason === 'ended' && endedEarly()) pendingReason = 'interrupted';
+              pendingFloor = chatLength() - 1;
+              try {
+                if (window.AndroidBridge && AndroidBridge.generationEndPending) {
+                  AndroidBridge.generationEndPending(pendingReason, true, pendingFloor);
+                }
+              } catch (e) {}
+            }
+          });
+          s.on('generation_ended', function() {
+            active = false;
+            sawEndEvent = true;
+            report(false);
+            scheduleEnd('ended');
+          });
+          s.on('generation_stopped', function() {
+            active = false;
+            report(false);
+            endPending = false;
+            cancelNativeEnd();
+            reported = true;
+          });
+        } catch (e) {}
+      }
+      attach();
+    })();
+
+    // 8. Android back-button handler
+    //
+    // Every branch here answers one question: did this press dismiss something the reader can see?
+    // A branch that answers "yes" without the thing actually closing swallows the press, and the
+    // next press swallows another one.
+    var closePromptOpen = false;
+
+    function pressEscape() {
+      document.dispatchEvent(new KeyboardEvent('keydown',
+        { key:'Escape', code:'Escape', keyCode:27, which:27, bubbles:true, cancelable:true }));
+    }
+
+    // The dialogue popup is shown and hidden through #shadow_popup; the popup element itself keeps
+    // its box, so its offsetParent says nothing about whether anything is on screen.
+    function dialoguePopupUp() {
+      var shadow = document.getElementById('shadow_popup');
+      if (!shadow) return false;
+      var style = window.getComputedStyle(shadow);
+      return style.display !== 'none' && style.visibility !== 'hidden';
+    }
+
     window.__ctrlHandleBack = function() {
+      // The tavern's popups are native <dialog> elements opened with showModal(): they sit in the
+      // top layer, so offsetParent is null for every one of them, and the visibility test that
+      // works for ordinary boxes says "not on screen" while the question fills the screen.
+      var dialog = document.querySelector('dialog.popup[open]');
+      if (dialog) {
+        // The cancel button resolves the popup's promise, which is also what clears the flag this
+        // handler keeps. Closing the element directly would leave the promise pending and the flag
+        // set, and the next press would be swallowed.
+        var cancelButton = dialog.querySelector('.popup-button-cancel');
+        if (cancelButton) {
+          cancelButton.click();
+          return 'consumed';
+        }
+        var closeButton = dialog.querySelector('.popup-button-close');
+        if (closeButton) {
+          closeButton.click();
+          return 'consumed';
+        }
+        return 'consumed';
+      }
+      // Older cores render the same question into #shadow_popup instead.
+      if (dialoguePopupUp()) {
+        var legacyCancel = document.getElementById('dialogue_popup_cancel');
+        if (legacyCancel) {
+          legacyCancel.click();
+          return 'consumed';
+        }
+        pressEscape();
+        return 'consumed';
+      }
       var popup = document.querySelector(
         '#character_popup:not([style*="display:none"]),' +
-        '#dialogue_popup:not([style*="display:none"]),' +
         '#world_popup:not([style*="display:none"]),' +
-        '#select_chat_popup:not([style*="display:none"]),' +
-        '.popup:not(.hidden)'
+        '#select_chat_popup:not([style*="display:none"])'
       );
       if (popup && popup.offsetParent !== null) {
-        document.dispatchEvent(new KeyboardEvent('keydown',
-          { key:'Escape', code:'Escape', keyCode:27, which:27, bubbles:true, cancelable:true }));
+        pressEscape();
         return 'consumed';
       }
+      // A drawer opens by a class on its content and closes by its own header, not by Escape.
       var drawer = document.querySelector('.drawer-content.openDrawer');
       if (drawer && drawer.offsetParent !== null) {
-        document.dispatchEvent(new KeyboardEvent('keydown',
-          { key:'Escape', code:'Escape', keyCode:27, which:27, bubbles:true, cancelable:true }));
+        var toggle = drawer.parentElement && drawer.parentElement.querySelector('.drawer-toggle');
+        if (toggle) {
+          toggle.click();
+          return 'consumed';
+        }
+        pressEscape();
         return 'consumed';
       }
+      // `.mes_edit_done:visible` is a jQuery selector; querySelector throws on it, the throw was
+      // caught outside this function and the press turned into "nothing happened".
       var edit = document.getElementById('curEditTextarea');
       if (edit && edit.offsetParent !== null) {
-        var done = document.querySelector('.mes_edit_done:visible');
-        if (done) { done.click(); return 'consumed'; }
+        var done = document.querySelector('.mes_edit_done');
+        if (done && done.offsetParent !== null) {
+          done.click();
+        } else {
+          pressEscape();
+        }
+        return 'consumed';
+      }
+      // A chat is open: back means "close this chat", not a jump to the console. The tavern's
+      // close action has no confirmation of its own, so the confirmation is asked here with the
+      // tavern's own popup, and the action itself is the tavern's menu item, not a copy of it.
+      var ctx = null;
+      var inChat = false;
+      try {
+        ctx = SillyTavern.getContext();
+        inChat = !!(ctx && ctx.chatId && Array.isArray(ctx.chat) && ctx.chat.length);
+      } catch (e) { inChat = false; }
+      if (inChat) {
+        var closeEntry = document.getElementById('option_close_chat');
+        if (ctx && typeof ctx.callGenericPopup === 'function' && closeEntry) {
+          // A second press while the question is on screen must not stack a second question on
+          // top of it: two promises, and confirming both closes the chat twice.
+          if (closePromptOpen) return 'consumed';
+          closePromptOpen = true;
+          // Leaving the tavern is a third answer: back inside a chat asks about closing it, so a
+          // reader who wanted the console had to close what they were reading first. The result
+          // is outside the tavern's own range so it cannot be confused with ok or cancel.
+          var CONSOLE_RESULT = 100;
+          ctx.callGenericPopup('离开聊天？', ctx.POPUP_TYPE.CONFIRM, null, {
+            okButton: '关闭聊天', cancelButton: '取消',
+            customButtons: [{ text: '回控制台', result: CONSOLE_RESULT }],
+            onOpen: function (popup) {
+              try {
+                if (!popup || !popup.buttonControls || !popup.okButton || !popup.cancelButton) return;
+                var controls = popup.buttonControls;
+                var custom = controls.querySelector('.popup-button-custom');
+                // Cancel first, the way every other dialog in the app orders them; the commit on
+                // the right, and leaving in between.
+                controls.insertBefore(popup.cancelButton, custom || popup.okButton);
+                controls.insertBefore(popup.okButton, null);
+              } catch (e) {}
+            },
+          }).then(function (result) {
+            closePromptOpen = false;
+            if (result === CONSOLE_RESULT) {
+              try {
+                if (window.AndroidBridge && AndroidBridge.openConsole) AndroidBridge.openConsole();
+              } catch (e) {}
+              return;
+            }
+            if (result !== ctx.POPUP_RESULT.AFFIRMATIVE) return;
+            var entry = document.getElementById('option_close_chat');
+            if (entry) entry.click();
+          }).catch(function () { closePromptOpen = false; });
+          return 'consumed';
+        }
+        if (closeEntry) { closeEntry.click(); return 'consumed'; }
       }
       return 'noop';
     };

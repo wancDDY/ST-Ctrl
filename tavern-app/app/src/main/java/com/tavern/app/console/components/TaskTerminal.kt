@@ -3,6 +3,7 @@ package com.tavern.app.console.components
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -33,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -42,7 +45,7 @@ import androidx.compose.ui.unit.sp
 import com.tavern.app.console.theme.AppRadius
 import com.tavern.app.console.theme.AppSpacing
 import com.tavern.app.console.theme.LocalAppColors
-import com.tavern.app.console.theme.LogColors
+import com.tavern.app.console.theme.LocalLogPalette
 import com.tavern.app.util.FormatUtils
 import kotlinx.coroutines.delay
 
@@ -51,18 +54,15 @@ private const val TERMINAL_LINE_HEIGHT_SP = 15
 
 /**
  * Live output of one long task, drawn as a terminal: the operation as a command line, the
- * steps it has taken, and a footer carrying the elapsed time and the bytes moved.
+ * steps it has taken, and a footer carrying the bytes moved.
  *
- * The elapsed counter runs on its own timer rather than on progress events. A transfer that
- * reports no length produces no events at all for its whole duration, and a clock frozen at
- * 0s is indistinguishable from a task that has died.
+ * The plate and ink follow the log palette so the card stays readable in both themes.
  */
 @Composable
 fun TaskTerminal(
     command: String,
     lines: List<String>,
     status: String,
-    startedAt: Long,
     running: Boolean,
     modifier: Modifier = Modifier,
     fraction: Float? = null,
@@ -75,17 +75,9 @@ fun TaskTerminal(
      */
     cancelLabel: String? = null,
     onCancel: (() -> Unit)? = null,
-    hint: String? = null,
     maxLines: Int = 8,
 ) {
-    var now by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(running) {
-        while (running) {
-            now = System.currentTimeMillis()
-            delay(250L)
-        }
-    }
-    val seconds = ((now - startedAt) / 1000L).coerceAtLeast(0L)
+    val palette = LocalLogPalette.current
     val scroll = rememberScrollState()
     val shown = if (lines.size > maxLines) lines.takeLast(maxLines) else lines
     LaunchedEffect(shown.size) {
@@ -94,19 +86,31 @@ fun TaskTerminal(
         scroll.scrollTo(scroll.maxValue)
     }
 
-    val meta = buildString {
-        append(seconds).append("s")
-        if (downloaded > 0L) {
-            append("，").append(FormatUtils.fileSize(downloaded))
-            if (total > 0L) append(" / ").append(FormatUtils.fileSize(total))
-        }
+    // One amount only: elapsed time measured how long the run had been sitting there, which
+    // said nothing about the transfer, and a second size readout repeated the phase above.
+    val meta = if (downloaded > 0L) {
+        FormatUtils.fileSize(downloaded) + if (total > 0L) " / " + FormatUtils.fileSize(total) else ""
+    } else {
+        ""
     }
+
+    // The panel replaces the control that was just pressed, and a block this tall landing in one
+    // frame reads as the page jumping. Only the arrival is animated: the lines below are written by
+    // events and a per-line fade would trail the stream.
+    var arrived by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { arrived = true }
+    val appear by animateFloatAsState(
+        targetValue = if (arrived) 1f else 0f,
+        animationSpec = tween(160),
+        label = "terminalAppear"
+    )
 
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .alpha(appear)
             .clip(RoundedCornerShape(AppRadius.sm))
-            .background(LogColors.Plate)
+            .background(palette.plate)
             .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -122,13 +126,13 @@ fun TaskTerminal(
                 modifier = Modifier.weight(1f),
                 fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace,
-                color = LogColors.Default,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             if (cancelLabel != null && onCancel != null) {
                 TextButton(onClick = onCancel) {
-                    Text(cancelLabel, color = LogColors.Error, fontSize = 12.sp)
+                    Text(cancelLabel, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                 }
             }
         }
@@ -145,13 +149,17 @@ fun TaskTerminal(
                     fontSize = TERMINAL_LINE_SP.sp,
                     lineHeight = TERMINAL_LINE_HEIGHT_SP.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = terminalLineColor(line)
+                    color = terminalLineColor(line, palette)
                 )
             }
         }
 
         Spacer(modifier = Modifier.height(AppSpacing.sm))
-        TerminalProgressLine(fraction = fraction, color = LocalAppColors.current.accent)
+        TerminalProgressLine(
+            fraction = fraction,
+            color = LocalAppColors.current.accent,
+            track = palette.ink.copy(alpha = 0.14f),
+        )
         Spacer(modifier = Modifier.height(4.dp))
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -159,7 +167,7 @@ fun TaskTerminal(
                 modifier = Modifier.weight(1f),
                 fontSize = TERMINAL_LINE_SP.sp,
                 fontFamily = FontFamily.Monospace,
-                color = LogColors.Muted,
+                color = palette.muted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -167,12 +175,8 @@ fun TaskTerminal(
                 meta,
                 fontSize = TERMINAL_LINE_SP.sp,
                 fontFamily = FontFamily.Monospace,
-                color = LogColors.Muted
+                color = palette.muted
             )
-        }
-        if (hint != null) {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(hint, fontSize = 10.sp, color = LogColors.Muted)
         }
     }
 }
@@ -183,12 +187,12 @@ fun TaskTerminal(
  * still would say the opposite.
  */
 @Composable
-private fun TerminalProgressLine(fraction: Float?, color: Color) {
+private fun TerminalProgressLine(fraction: Float?, color: Color, track: Color) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(2.dp)
-            .background(LogColors.Default.copy(alpha = 0.14f))
+            .background(track)
     ) {
         if (fraction != null) {
             Box(
@@ -222,8 +226,9 @@ private fun TerminalProgressLine(fraction: Float?, color: Color) {
     }
 }
 
-private fun terminalLineColor(line: String): Color = when {
-    line.startsWith("✗") -> LogColors.Error
-    line.startsWith("✓") -> LogColors.Success
-    else -> LogColors.Default
+@Composable
+private fun terminalLineColor(line: String, palette: com.tavern.app.console.theme.LogPalette): Color = when {
+    line.startsWith("✗") -> MaterialTheme.colorScheme.error
+    line.startsWith("✓") -> palette.success
+    else -> palette.ink
 }

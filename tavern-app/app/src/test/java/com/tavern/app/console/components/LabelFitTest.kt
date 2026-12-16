@@ -1,6 +1,7 @@
 package com.tavern.app.console.components
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -42,5 +43,22 @@ class LabelFitTest {
     @Test
     fun `an empty map asks for nothing`() {
         assertEquals(emptyList<Int>(), labelsThatFit(emptyList()))
+    }
+
+    @Test
+    fun `the keep mask marks the labels the fit keeps`() {
+        // Already in placement order, which is the contract of the mask form.
+        val boxes = listOf(box(0, 9f, 0f, 0f), box(1, 5f, 40f, 0f), box(2, 1f, 70f, 0f))
+        val keep = labelKeepMask(boxes, 3, LabelFitScratch())
+        assertEquals(listOf(true, false, true), keep.toList())
+    }
+
+    @Test
+    fun `a second frame reuses the mask instead of building another`() {
+        val scratch = LabelFitScratch()
+        val first = labelKeepMask(listOf(box(0, 9f, 0f, 0f)), 4, scratch)
+        val second = labelKeepMask(listOf(box(2, 9f, 0f, 0f)), 4, scratch)
+        assertSame(first, second)
+        assertEquals(listOf(false, false, true, false), second.toList())
     }
 }

@@ -1,30 +1,34 @@
 package com.tavern.app.console.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Alignment
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.tavern.app.console.theme.AppAlpha
+import com.tavern.app.console.theme.AppRadius
 import com.tavern.app.console.theme.AppDimens
 import com.tavern.app.console.theme.AppCardShape
+import com.tavern.app.console.theme.rowPressable
 import com.tavern.app.console.theme.AppSpacing
 import com.tavern.app.console.theme.LocalAppColors
 
@@ -54,18 +58,31 @@ fun SoftActionButton(
     // the reader is looking at the control they just pressed, not at the middle of the page.
     loading: Boolean = false,
 ) {
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled && !loading,
-        // A page-level action is still a touch target: 40dp reads fine but is under the
-        // 48dp the rest of the console holds to, and the two buttons beside each other
-        // end up at different heights.
-        modifier = modifier.heightIn(min = AppDimens.controlHeight),
-        colors = appOutlinedButtonColors(contentColor = color),
-        border = appOutlinedButtonBorder(contentColor = color),
+    // The panel's own surface with one outline: the outline names the control, and the
+    // label carries the meaning. A surfaceVariant fill rose above the page in the dark
+    // theme and sank below it in the light one, where the page is already white.
+    Surface(
+        modifier = modifier
+            .heightIn(min = AppDimens.controlHeight)
+            .clip(AppCardShape)
+            .then(
+                if (enabled && !loading) {
+                    Modifier.rowPressable(onClick = onClick, pressScale = 0.95f, radius = AppRadius.md)
+                } else {
+                    // A control that cannot run does not shrink: the scale is the strongest thing
+                    // this button says, and spending it on a disabled press claims the action took.
+                    Modifier
+                }
+            ),
         shape = AppCardShape,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(AppDimens.hairline, MaterialTheme.colorScheme.outline),
     ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
         if (loading) {
             // Same colour as the label. The accent read as a second brand on a control that is
             // not the primary action, and the red of a destructive label already carries its own
@@ -82,46 +99,9 @@ fun SoftActionButton(
             Icon(icon, contentDescription = null, tint = color, modifier = Modifier.padding(end = 4.dp))
         }
         if (text.isNotEmpty()) {
-            Text(text, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+            Text(text, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = color)
         }
-    }
-}
-
-/**
- * The action button: install, download, update. It is a button and reads as one —
- * a soft fill in the action colour with the label on top — because a page-level
- * action has to look pressable. The action colour keeps it apart from the theme
- * accent, which belongs to state rather than to actions.
- */
-@Composable
-fun ActionButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    icon: ImageVector? = null
-) {
-    val action = LocalAppColors.current.action
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.heightIn(min = 40.dp),
-        colors = appTonalButtonColors(accent = action),
-        shape = AppCardShape,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp)
-    ) {
-        if (icon != null) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = action,
-                modifier = Modifier
-                    .padding(end = AppSpacing.xs)
-                    .size(AppDimens.iconMd)
-            )
         }
-        Text(text, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = action)
     }
 }
 
@@ -141,7 +121,16 @@ fun DialogConfirmButton(
 ) {
     // A floor on the width: these buttons swap their label for a running state, and without it
     // the control grew and shrank under the reader's finger.
-    TextButton(onClick = onClick, enabled = enabled, modifier = modifier.widthIn(min = 88.dp)) {
+    // The ripple follows the button's content colour, so a destructive label drew a red disc
+    // behind the text the instant it was held. The label keeps its colour; the press stays neutral.
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.widthIn(min = 88.dp),
+        colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ),
+    ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelLarge,
@@ -151,6 +140,33 @@ fun DialogConfirmButton(
             color = if (enabled) color else color.copy(alpha = AppAlpha.disabled)
         )
     }
+}
+
+/**
+ * A text action that sits inside a card or a row: the retry link on a diagnosis card, the value on
+ * a settings row.
+ *
+ * A TextButton's press is drawn as a pill the width of its minimum, so a four-character link turns
+ * into a capsule under the finger and reads as a second button appearing. The highlight here is
+ * the app's own row ripple, bounded to the padded text.
+ */
+@Composable
+fun InlineTextAction(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    color: Color = LocalAppColors.current.accent,
+) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.Medium,
+        color = if (enabled) color else color.copy(alpha = AppAlpha.disabled),
+        modifier = modifier
+            .rowPressable(enabled = enabled, radius = AppRadius.sm, onClick = onClick)
+            .padding(horizontal = AppSpacing.xs, vertical = 2.dp),
+    )
 }
 
 @Composable

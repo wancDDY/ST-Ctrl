@@ -23,9 +23,62 @@ import com.tavern.app.console.theme.AppSpacing
 import com.tavern.app.console.theme.rowPressable
 
 /**
+ * One thing a backup can carry: what it is called, what it contains, and how to read and flip it.
+ *
+ * The switches and the confirmation summary both walk this list. The summary has to name exactly
+ * what the switches say, and two hand-kept copies of the same titles drift apart.
+ *
+ * Settings and the core's config.yaml share one row: both are "how this install is set up", and a
+ * single file is not a choice worth its own switch. They stay two flags underneath so an archive
+ * made by an older build still restores.
+ */
+private class ScopeRowSpec(
+    val title: String,
+    val detail: (BackupScope) -> String,
+    val isOn: (BackupScope) -> Boolean,
+    val toggle: (BackupScope) -> BackupScope,
+)
+
+private val SCOPE_ROWS = listOf(
+    ScopeRowSpec(
+        title = "聊天与角色数据",
+        detail = { "聊天记录、角色、世界书、记忆、主题与背景" },
+        isOn = { it.chats },
+        toggle = { it.copy(chats = !it.chats) },
+    ),
+    ScopeRowSpec(
+        title = "角色卡仓库",
+        detail = { "仓库里的角色卡与全部版本，存放在应用私有目录" },
+        isOn = { it.library },
+        toggle = { it.copy(library = !it.library) },
+    ),
+    ScopeRowSpec(
+        title = "扩展程序",
+        detail = { "已安装的扩展及其数据" },
+        isOn = { it.extensions },
+        toggle = { it.copy(extensions = !it.extensions) },
+    ),
+    ScopeRowSpec(
+        title = "设置与配置",
+        detail = { "主题、端口、开关、备份计划，与核心的 config.yaml" },
+        isOn = { it.appSettings && it.coreConfig },
+        toggle = {
+            val on = it.appSettings && it.coreConfig
+            it.copy(appSettings = !on, coreConfig = !on)
+        },
+    ),
+    ScopeRowSpec(
+        title = "包含 API Key",
+        detail = { if (it.apiKeys) "备份可完整还原连接配置" else "备份不写入密钥文件" },
+        isOn = { it.apiKeys },
+        toggle = { it.copy(apiKeys = !it.apiKeys) },
+    ),
+)
+
+/**
  * The six things a backup can carry, as switches.
  *
- * Shared by the automatic backup screen and the one-off backup dialog: the same
+ * Shared by the automatic backup screen and the one-off backup page: the same
  * choice governs both, and a reader who ticked something off in one place should
  * not find it back on in the other.
  */
@@ -36,54 +89,16 @@ internal fun BackupScopeSection(
     muted: Color,
     onChange: (BackupScope) -> Unit,
 ) {
-    BackupScopeRow(
-        title = "聊天与角色数据",
-        detail = "聊天记录、角色、世界书、记忆",
-        checked = scope.chats,
-        onBg = onBg,
-        muted = muted,
-        onToggle = { onChange(scope.copy(chats = !scope.chats)) }
-    )
-    BackupScopeRow(
-        title = "角色卡仓库",
-        detail = "仓库里的角色卡与全部版本，存放在应用私有目录",
-        checked = scope.library,
-        onBg = onBg,
-        muted = muted,
-        onToggle = { onChange(scope.copy(library = !scope.library)) }
-    )
-    BackupScopeRow(
-        title = "扩展程序",
-        detail = "已安装的扩展及其数据",
-        checked = scope.extensions,
-        onBg = onBg,
-        muted = muted,
-        onToggle = { onChange(scope.copy(extensions = !scope.extensions)) }
-    )
-    BackupScopeRow(
-        title = "核心配置",
-        detail = "核心的 config.yaml",
-        checked = scope.coreConfig,
-        onBg = onBg,
-        muted = muted,
-        onToggle = { onChange(scope.copy(coreConfig = !scope.coreConfig)) }
-    )
-    BackupScopeRow(
-        title = "应用设置",
-        detail = "主题、端口、开关与自动备份计划",
-        checked = scope.appSettings,
-        onBg = onBg,
-        muted = muted,
-        onToggle = { onChange(scope.copy(appSettings = !scope.appSettings)) }
-    )
-    BackupScopeRow(
-        title = "API Key",
-        detail = if (scope.apiKeys) "备份可完整还原连接配置" else "备份不写入密钥文件",
-        checked = scope.apiKeys,
-        onBg = onBg,
-        muted = muted,
-        onToggle = { onChange(scope.copy(apiKeys = !scope.apiKeys)) }
-    )
+    SCOPE_ROWS.forEach { row ->
+        BackupScopeRow(
+            title = row.title,
+            detail = row.detail(scope),
+            checked = row.isOn(scope),
+            onBg = onBg,
+            muted = muted,
+            onToggle = { onChange(row.toggle(scope)) },
+        )
+    }
     if (scope.isEmpty) {
         Spacer(modifier = Modifier.height(8.dp))
         Text(
@@ -93,6 +108,10 @@ internal fun BackupScopeSection(
         )
     }
 }
+
+/** Titles in the order the switches show them, for a summary that must name the same six. */
+internal fun BackupScope.selectedTitles(): List<String> =
+    SCOPE_ROWS.filter { it.isOn(this) }.map { it.title }
 
 @Composable
 private fun BackupScopeRow(

@@ -18,7 +18,17 @@ import org.json.JSONObject
 object AgentClient {
 
     const val BASE_PORT = 8123
-    const val MAX_PORT = 8127
+
+    // The service walks upward from the first port it is given and gives up after
+    // startServer(port, 5) attempts, so 8123..8128 is reachable. A range that stopped one short
+    // dropped a service listening on the last port: its recorded port failed the filter below and
+    // the page said the service was not running while it was. Change these two numbers together.
+    const val MAX_PORT = 8128
+
+    // The two whole-archive reads open every chat's file, and a library of eighteen hundred
+    // archives over chats of two thousand floors takes longer than the per-request default. Under
+    // it a slow frame came back as a null, which the page printed as a service that is not running.
+    private const val ARCHIVE_READ_TIMEOUT_MS = 15_000
 
     // The service refuses every read or run without this header. It is written by the service
     // beside its state, under the app's private files directory, so another app on the device can
@@ -92,11 +102,65 @@ object AgentClient {
             connection.disconnect()
         }
     }
+    /**
+     * One request whose answer is a JSON object, handed to [parse].
+     *
+     * Every call here fails the same way: no answer, a refusal status, or a body that is not the
+     * JSON the endpoint promises all come back as `null`, and the caller decides what a missing
+     * answer means for it. The default read timeout is the same everywhere except the two
+     * whole-archive reads and the pass, which say so where they call.
+     */
+    private suspend fun <T> callJson(
+        port: Int,
+        path: String,
+        method: String = "GET",
+        body: String? = null,
+        timeoutMs: Int = 4000,
+        parse: (JSONObject) -> T?,
+    ): T? = withContext(Dispatchers.IO) {
+        val raw = request(port, path, method, body, timeoutMs) ?: return@withContext null
+        runCatching { parse(JSONObject(raw)) }.getOrNull()
+    }
+
+    /**
+     * One request whose refusal still carries a sentence the page prints.
+     *
+     * The status code and the body both decide here: the pass reports "nothing to do" and "the
+     * service refused" with one report shape, and the rewind reads whether it started from the
+     * code. `null` still means the service gave no answer at all.
+     */
+    private suspend fun <T> callAnswer(
+        port: Int,
+        path: String,
+        method: String = "GET",
+        body: String? = null,
+        timeoutMs: Int = 4000,
+        parse: (code: Int, json: JSONObject) -> T?,
+    ): T? = withContext(Dispatchers.IO) {
+        val (code, raw) = requestWithStatus(port, path, method, body, timeoutMs)
+            ?: return@withContext null
+        runCatching { parse(code, JSONObject(raw)) }.getOrNull()
+    }
 
     suspend fun findPort(): Int? = withContext(Dispatchers.IO) {
+        // The service records where it listens. Probing a range takes the first port that answers,
+        // which is a service from an earlier run when one is still alive: its core is gone, so
+        // every call fails and the page reports the memory service as not running.
+        recordedPort()?.let { port ->
+            if (request(port, "/health") != null) return@withContext port
+        }
         for (port in BASE_PORT..MAX_PORT) {
             if (request(port, "/health") != null) return@withContext port
         }
+        null
+    }
+
+    /** The port the service last wrote, or null when it never got that far. */
+    private fun recordedPort(): Int? = try {
+        val file = File(tokenFile?.parentFile, "memory-port.txt")
+        if (!file.isFile) null
+        else JSONObject(file.readText()).optInt("port", 0).takeIf { it in BASE_PORT..MAX_PORT }
+    } catch (e: Exception) {
         null
     }
 
@@ -143,6 +207,16 @@ object AgentClient {
         /** Rows that carry cue words, against the rows there are: equal means nothing to repair. */
         val cuedEntries: Int = 0,
         val liveEntries: Int = 0,
+        /**
+         * The file name the archive was moved to when it could not be read. Its entry count is
+         * zero, and without this the row cannot be told apart from a chat nobody has organised.
+         */
+        val damagedFile: String? = null,
+        /**
+         * The archive was written by a newer build. It parses, but its fields mean what that build
+         * said they mean, so this one neither reads nor overwrites it.
+         */
+        val incompatibleSchema: Int? = null,
         /**
          * Rows that do not name who they are about, open threads above all. They are what the
          * light repair fills; a rewind is the other way to fix the same gap and costs the whole
@@ -239,6 +313,14 @@ object AgentClient {
         val lastSkipped: String = "",
         val lastParts: List<RequestPart> = emptyList(),
         /**
+         * The last turn split into the three waits a reader can feel apart: assembling the block
+         * here, the provider answering at all, and the first character landing. Null until a turn
+         * has been timed, so the page can leave the line out instead of printing zeros.
+         */
+        val lastBuildMs: Int? = null,
+        val lastFirstByteMs: Int? = null,
+        val lastFirstTextMs: Int? = null,
+        /**
          * The status and sentence the provider answered with when it refused the request. The
          * chat page shows only "Bad Request"; which limit was hit is only in here.
          */
@@ -282,6 +364,12 @@ object AgentClient {
         /** Cue words written by a repair pass; a dispatch can do this and read no message. */
         val cuesFilled: Int = 0,
         /**
+         * Why the runtime stepped over the chat, when it did. A pass that is waiting out a failure
+         * returns before spending a call, and without this the caller can only report the backlog
+         * as if the pass had run and come up short.
+         */
+        val skipReason: String = "",
+        /**
          * Floors the model would not file, stepped over so the chat keeps moving. Not a failure
          * and not organised: the message after a run names the number instead of saying "done".
          */
@@ -302,90 +390,112 @@ object AgentClient {
         val detail: String,
     )
 
-    suspend fun recallStatus(port: Int): RecallStatus? = withContext(Dispatchers.IO) {
-        val raw = request(port, "/v1/memory/recall") ?: return@withContext null
-        try {
-            val json = JSONObject(raw)
-            RecallStatus(
-                enabled = json.optBoolean("enabled", true),
-                source = json.optString("source", "none"),
-                ok = json.optBoolean("ok", false),
-                detail = json.optString("status")
-                    .ifEmpty { json.optString("model") }
-                    .ifEmpty { json.optString("endpoint") }
-                    .ifEmpty { json.optString("error") },
-            )
-        } catch (e: Exception) {
-            null
-        }
+    suspend fun recallStatus(port: Int): RecallStatus? = callJson(port, "/v1/memory/recall") { json ->
+        RecallStatus(
+            enabled = json.optBoolean("enabled", true),
+            source = json.optString("source", "none"),
+            ok = json.optBoolean("ok", false),
+            detail = json.optString("status")
+                .ifEmpty { json.optString("model") }
+                .ifEmpty { json.optString("endpoint") }
+                .ifEmpty { json.optString("error") },
+        )
     }
 
-    suspend fun memoryState(port: Int): ChatMemoryState? = withContext(Dispatchers.IO) {
-        val raw = request(port, "/v1/memory/state") ?: return@withContext null
-        try {
-            val json = JSONObject(raw)
-            val chats = json.optJSONArray("chats")
-            val rows = buildList {
-                for (index in 0 until (chats?.length() ?: 0)) {
-                    val row = chats?.optJSONObject(index) ?: continue
-                    add(
-                        ChatMemory(
-                            chatId = row.optString("chatId"),
-                            characterId = row.optString("characterId"),
-                            messageCount = row.optInt("messageCount"),
-                            lastIndex = row.optInt("lastIndex", -1),
-                            pending = row.optInt("pending"),
-                            restarted = row.optBoolean("restarted"),
-                            entries = row.optInt("entries"),
-                            cuedEntries = row.optInt("cuedEntries"),
-                            liveEntries = row.optInt("liveEntries"),
-                            untagged = row.optInt("untagged"),
-                            promptVersion = row.optInt("promptVersion"),
-                            digestChars = row.optInt("digestChars"),
-                            lastMessageAt = row.optLong("lastMessageAt"),
-                            updatedAt = row.optLong("updatedAt"),
-                            lastError = row.optString("lastError"),
-                            failures = row.optInt("failures"),
-                            retryAt = row.optLong("retryAt"),
-                            busy = row.optBoolean("busy"),
-                            progress = progressOf(row.optJSONObject("progress")),
-                            disabled = row.optBoolean("disabled"),
-                            skippedFloors = row.optInt("skippedFloors"),
-                            skippedFrom = row.optInt("skippedFrom", -1),
-                            skippedTo = row.optInt("skippedTo", -1),
-                            skippedReason = row.optString("skippedReason"),
-                        ),
-                    )
-                }
+    suspend fun memoryState(port: Int): ChatMemoryState? =
+        callJson(port, "/v1/memory/state", timeoutMs = ARCHIVE_READ_TIMEOUT_MS) { json ->
+            chatMemoryStateOf(json)
+        }
+
+    /**
+     * The library state, chat by chat. Every count the page shows comes from here, so the field
+     * mapping sits on its own rather than inside the request that fetches it.
+     */
+    private fun chatMemoryStateOf(json: JSONObject): ChatMemoryState {
+        val chats = json.optJSONArray("chats")
+        val rows = buildList {
+            for (index in 0 until (chats?.length() ?: 0)) {
+                val row = chats?.optJSONObject(index) ?: continue
+                add(
+                    ChatMemory(
+                        chatId = row.optString("chatId"),
+                        characterId = row.optString("characterId"),
+                        messageCount = row.optInt("messageCount"),
+                        lastIndex = row.optInt("lastIndex", -1),
+                        pending = row.optInt("pending"),
+                        restarted = row.optBoolean("restarted"),
+                        entries = row.optInt("entries"),
+                        cuedEntries = row.optInt("cuedEntries"),
+                        liveEntries = row.optInt("liveEntries"),
+                        damagedFile = row.optJSONObject("damaged")
+                            ?.optString("file")?.takeIf { it.isNotEmpty() },
+                        incompatibleSchema = row.optJSONObject("incompatible")
+                            ?.optInt("schema")?.takeIf { it > 0 },
+                        untagged = row.optInt("untagged"),
+                        promptVersion = row.optInt("promptVersion"),
+                        digestChars = row.optInt("digestChars"),
+                        lastMessageAt = row.optLong("lastMessageAt"),
+                        updatedAt = row.optLong("updatedAt"),
+                        lastError = row.optString("lastError"),
+                        failures = row.optInt("failures"),
+                        retryAt = row.optLong("retryAt"),
+                        busy = row.optBoolean("busy"),
+                        progress = progressOf(row.optJSONObject("progress")),
+                        disabled = row.optBoolean("disabled"),
+                        skippedFloors = row.optInt("skippedFloors"),
+                        skippedFrom = row.optInt("skippedFrom", -1),
+                        skippedTo = row.optInt("skippedTo", -1),
+                        skippedReason = row.optString("skippedReason"),
+                    ),
+                )
             }
-            val last = json.optJSONObject("lastInjection")
-            ChatMemoryState(
-                enabled = json.optBoolean("chatMemoryEnabled"),
-                modelTakeover = json.optBoolean("modelTakeover"),
-                running = progressOf(json.optJSONObject("running")),
-                chats = rows.sortedBy { it.characterId.lowercase() },
-                lastInjectedChars = last?.optInt("chars"),
-                lastInjectedChat = last?.optString("chat").orEmpty(),
-                lastInjectedCharacter = last?.optString("character").orEmpty(),
-                lastInjectedAt = last?.optLong("at") ?: 0,
-                lastInjectedExcerpts = last?.optInt("excerpts") ?: 0,
-                lastInjectedBudget = last?.takeIf { it.has("budget") }?.optInt("budget"),
-                lastSpent = last?.optInt("spent") ?: 0,
-                lastWindow = last?.optJSONObject("limits")?.optInt("promptTokens") ?: 0,
-                lastSkipped = last?.optString("skipped").orEmpty(),
-                lastParts = partsOf(last?.optJSONArray("compose")),
-                lastProviderStatus = last?.optJSONObject("providerError")?.optInt("status") ?: 0,
-                lastProviderDetail = last?.optJSONObject("providerError")?.optString("detail").orEmpty(),
-                cuedEntries = json.optJSONObject("cueCoverage")?.optInt("cued") ?: 0,
-                cueEntries = json.optJSONObject("cueCoverage")?.optInt("entries") ?: 0,
-                emptyArchive = json.optBoolean("emptyArchive"),
-                promptVersion = json.optInt("promptVersion"),
-                orphanCount = json.optJSONObject("orphans")?.optInt("count") ?: 0,
-                orphanTrashDir = json.optJSONObject("orphans")?.optString("trashDir").orEmpty(),
-                orphanBytes = json.optJSONObject("orphans")?.optLong("bytes") ?: 0,
-            )
-        } catch (e: Exception) {
-            null
+        }
+        val last = json.optJSONObject("lastInjection")
+        return ChatMemoryState(
+            enabled = json.optBoolean("chatMemoryEnabled"),
+            modelTakeover = json.optBoolean("modelTakeover"),
+            running = progressOf(json.optJSONObject("running")),
+            chats = rows.sortedBy { it.characterId.lowercase() },
+            lastInjectedChars = last?.optInt("chars"),
+            lastInjectedChat = last?.optString("chat").orEmpty(),
+            lastInjectedCharacter = last?.optString("character").orEmpty(),
+            lastInjectedAt = last?.optLong("at") ?: 0,
+            lastInjectedExcerpts = last?.optInt("excerpts") ?: 0,
+            lastInjectedBudget = last?.takeIf { it.has("budget") }?.optInt("budget"),
+            lastSpent = last?.optInt("spent") ?: 0,
+            lastWindow = last?.optJSONObject("limits")?.optInt("promptTokens") ?: 0,
+            lastSkipped = last?.optString("skipped").orEmpty(),
+            lastParts = partsOf(last?.optJSONArray("compose")),
+            lastBuildMs = numberOrNull(last?.optJSONObject("ms"), "total"),
+            lastFirstByteMs = numberOrNull(last?.optJSONObject("answer"), "firstByte"),
+            lastFirstTextMs = numberOrNull(last?.optJSONObject("answer"), "firstText"),
+            lastProviderStatus = last?.optJSONObject("providerError")?.optInt("status") ?: 0,
+            lastProviderDetail = last?.optJSONObject("providerError")?.optString("detail").orEmpty(),
+            cuedEntries = json.optJSONObject("cueCoverage")?.optInt("cued") ?: 0,
+            cueEntries = json.optJSONObject("cueCoverage")?.optInt("entries") ?: 0,
+            emptyArchive = json.optBoolean("emptyArchive"),
+            promptVersion = json.optInt("promptVersion"),
+            orphanCount = json.optJSONObject("orphans")?.optInt("count") ?: 0,
+            orphanTrashDir = json.optJSONObject("orphans")?.optString("trashDir").orEmpty(),
+            orphanBytes = json.optJSONObject("orphans")?.optLong("bytes") ?: 0,
+        )
+    }
+
+    /**
+     * Moves the watermark back to the first stretch a pass stepped over, so the next pass reads
+     * those floors again. Returns the floor it rewound to, or null when there was nothing to redo.
+     */
+    suspend fun memoryRewind(port: Int, chatId: String, characterId: String): Int? {
+        val payload = JSONObject().apply {
+            put("chatId", chatId)
+            if (characterId.isNotBlank()) put("characterId", characterId)
+        }.toString()
+        return callJson(port, "/v1/memory/rewind", method = "POST", body = payload) { json ->
+            if (!json.optBoolean("ok", false) || json.optBoolean("skipped", false)) {
+                null
+            } else {
+                json.optInt("from", -1).takeIf { it >= 0 }
+            }
         }
     }
 
@@ -408,7 +518,7 @@ object AgentClient {
          * refused batch every couple of minutes.
          */
         force: Boolean = false,
-    ): MemoryRunReport? = withContext(Dispatchers.IO) {
+    ): MemoryRunReport? {
         val payload = JSONObject().apply {
             if (!chatId.isNullOrEmpty()) put("chatId", chatId)
             if (!chatId.isNullOrEmpty() && characterId.isNotBlank()) put("characterId", characterId)
@@ -417,18 +527,27 @@ object AgentClient {
             if (force) put("force", true)
         }.toString()
         // One pass can involve several model calls; the default read timeout would cut it off.
-        // Status kept, not collapsed into null: the page has to be able to say "nothing to do"
-        // rather than "no answer", and those are the same value once the code is thrown away.
-        val (code, raw) = requestWithStatus(
+        // A refusal keeps its own report: the page has to be able to say "nothing to do" rather
+        // than "no answer", and those are the same value once the code is thrown away.
+        return callAnswer(
             port,
             "/v1/memory/run",
             method = "POST",
             body = payload,
             timeoutMs = 600_000,
-        ) ?: return@withContext null
-        if (code !in 200..299) {
-            return@withContext runCatching {
-                val json = JSONObject(raw)
+        ) { code, json ->
+            if (code in 200..299) {
+                MemoryRunReport(
+                    processed = json.optInt("processed"),
+                    skipped = json.optInt("skipped"),
+                    skipReason = json.optJSONArray("results")
+                        ?.optJSONObject(0)?.optString("reason").orEmpty(),
+                    cuesFilled = json.optInt("cuesFilled"),
+                    declinedFloors = json.optInt("declinedFloors"),
+                    failed = json.optInt("failed"),
+                    remaining = json.optInt("remaining"),
+                )
+            } else {
                 MemoryRunReport(
                     processed = 0,
                     skipped = 0,
@@ -436,24 +555,10 @@ object AgentClient {
                     refused = json.optString("error"),
                     refusedDetail = json.optString("detail"),
                 )
-            }.getOrNull()
-        }
-        try {
-            val json = JSONObject(raw)
-            MemoryRunReport(
-                processed = json.optInt("processed"),
-                skipped = json.optInt("skipped"),
-                cuesFilled = json.optInt("cuesFilled"),
-                declinedFloors = json.optInt("declinedFloors"),
-                failed = json.optInt("failed"),
-                remaining = json.optInt("remaining"),
-            )
-        } catch (e: Exception) {
-            null
+            }
         }
     }
 
-    /** One stored memory entry of a chat, with the message range it was extracted from. */
     /** One digested stretch of the chat's earlier history, with the floors it covers. */
     data class MemoryArc(
         val text: String,
@@ -468,6 +573,7 @@ object AgentClient {
         val text: String = "",
     )
 
+    /** One stored memory entry of a chat, with the message range it was extracted from. */
     data class MemoryEntry(
         val id: String,
         val text: String,
@@ -493,7 +599,6 @@ object AgentClient {
         val summary: String,
     )
 
-    /** One chat's memory as the page shows it: digest, entries and watermark in one answer. */
     /**
      * One circle of people who keep standing in the same scenes, as the core wrote it down.
      *
@@ -513,12 +618,17 @@ object AgentClient {
         val groups: List<MemoryCommunity>,
     )
 
+    /** One chat's memory as the page shows it: digest, entries and watermark in one answer. */
     data class MemoryDetail(
         val chatId: String,
         val characterId: String,
         val messageCount: Int,
         val lastIndex: Int,
         val pending: Int,
+        /** The file the archive was moved to when it could not be read. */
+        val damagedFile: String? = null,
+        /** The archive was written by a newer build; this one leaves it alone. */
+        val incompatibleSchema: Int? = null,
         /** Rows the current prompt version wrote, and how many came from an earlier one. */
         val currentRows: Int = 0,
         val staleRows: Int = 0,
@@ -566,6 +676,8 @@ object AgentClient {
 
     /** One stretch of chat, the row the timeline and the star map read. */
     data class MemoryScene(
+        /** The row's own id; what an edit names, since floors can be re-read. */
+        val id: String = "",
         val from: Int,
         val to: Int,
         val location: String = "",
@@ -757,6 +869,7 @@ object AgentClient {
                 val row = array.optJSONObject(index) ?: continue
                 add(
                     MemoryScene(
+                        id = row.optString("id"),
                         from = row.optInt("from", -1),
                         to = row.optInt("to", -1),
                         location = row.optString("location"),
@@ -888,6 +1001,13 @@ object AgentClient {
         )
     }
 
+    /** A millisecond count from a trace object, or null when the turn was not timed that way. */
+    private fun numberOrNull(host: JSONObject?, key: String): Int? {
+        if (host == null || host.isNull(key)) return null
+        if (!host.has(key)) return null
+        return host.optInt(key)
+    }
+
     /** The largest messages of the last request, largest first; the runtime already sorted them. */
     private fun partsOf(rows: JSONArray?): List<RequestPart> {
         val parts = buildList {
@@ -944,83 +1064,84 @@ object AgentClient {
 
     /** Reads one chat's stored memory, newest entry first. */
     suspend fun memoryDetail(port: Int, chatId: String, characterId: String): MemoryDetail? =
-        withContext(Dispatchers.IO) {
-            val raw = request(
-                port,
-                "/v1/memory/entries?chatId=" + encoded(chatId) +
-                    "&characterId=" + encoded(characterId),
-            ) ?: return@withContext null
-        try {
-            val json = JSONObject(raw)
-            if (!json.optBoolean("ok", false)) return@withContext null
-            val arr = json.optJSONArray("entries") ?: JSONArray()
-            val entries = buildList {
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    add(
-                        MemoryEntry(
-                            id = o.optString("id"),
-                            text = o.optString("text"),
-                            tags = buildList {
-                                val tags = o.optJSONArray("tags")
-                                for (t in 0 until (tags?.length() ?: 0)) add(tags?.optString(t).orEmpty())
-                            },
-                            kind = o.optString("kind", "fact"),
-                            from = o.optInt("from", -1),
-                            to = o.optInt("to", -1),
-                            createdAt = o.optLong("createdAt"),
-                            pinned = o.optBoolean("pinned"),
-                            salience = o.optInt("salience", 1),
-                        ),
-                    )
+        callJson(
+            port,
+            "/v1/memory/entries?chatId=" + encoded(chatId) + "&characterId=" + encoded(characterId),
+            timeoutMs = ARCHIVE_READ_TIMEOUT_MS,
+        ) { json -> memoryDetailOf(json, chatId) }
+
+    /** One chat's stored memory, field by field, or null when the runtime answered `ok: false`. */
+    private fun memoryDetailOf(json: JSONObject, chatId: String): MemoryDetail? {
+        if (!json.optBoolean("ok", false)) return null
+        val arr = json.optJSONArray("entries") ?: JSONArray()
+        val entries = buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    MemoryEntry(
+                        id = o.optString("id"),
+                        text = o.optString("text"),
+                        tags = buildList {
+                            val tags = o.optJSONArray("tags")
+                            for (t in 0 until (tags?.length() ?: 0)) add(tags?.optString(t).orEmpty())
+                        },
+                        kind = o.optString("kind", "fact"),
+                        from = o.optInt("from", -1),
+                        to = o.optInt("to", -1),
+                        createdAt = o.optLong("createdAt"),
+                        pinned = o.optBoolean("pinned"),
+                        salience = o.optInt("salience", 1),
+                    ),
+                )
+            }
+        }.reversed()
+        return MemoryDetail(
+            chatId = json.optString("chatId", chatId),
+            characterId = json.optString("characterId"),
+            messageCount = json.optInt("messageCount"),
+            lastIndex = json.optInt("lastIndex", -1),
+            pending = json.optInt("pending"),
+            damagedFile = json.optJSONObject("damaged")
+                ?.optString("file")?.takeIf { it.isNotEmpty() },
+            incompatibleSchema = json.optJSONObject("incompatible")
+                ?.optInt("schema")?.takeIf { it > 0 },
+            currentRows = json.optInt("currentRows"),
+            staleRows = json.optInt("staleRows"),
+            rebuildFrom = json.optInt("rebuildFrom"),
+            restarted = json.optBoolean("restarted"),
+            lastError = json.optString("lastError"),
+            failures = json.optInt("failures"),
+            retryAt = json.optLong("retryAt"),
+            updatedAt = json.optLong("updatedAt"),
+            digest = json.optString("digest"),
+            entries = entries,
+            arcs = arcsOf(json.optJSONArray("arcs")),
+            summaries = summariesOf(json.optJSONArray("summaries")),
+            state = memoryStateOf(json.optJSONObject("state")),
+            events = eventsOf(json.optJSONArray("events")),
+            scenes = scenesOf(json.optJSONArray("scenes")),
+            attributes = attributesOf(json.optJSONArray("attributes")),
+            entities = entitiesOf(json.optJSONArray("entities")),
+            communities = communitiesOf(json.optJSONObject("communities")),
+            journal = journalOf(json.optJSONArray("journal")),
+            forgotten = buildList {
+                val rows = json.optJSONArray("forgotten")
+                for (i in 0 until (rows?.length() ?: 0)) {
+                    val topic = rows?.optJSONObject(i)?.optString("topic").orEmpty()
+                    if (topic.isNotEmpty()) add(topic)
                 }
-            }.reversed()
-            MemoryDetail(
-                chatId = json.optString("chatId", chatId),
-                characterId = json.optString("characterId"),
-                messageCount = json.optInt("messageCount"),
-                lastIndex = json.optInt("lastIndex", -1),
-                pending = json.optInt("pending"),
-                currentRows = json.optInt("currentRows"),
-                staleRows = json.optInt("staleRows"),
-                rebuildFrom = json.optInt("rebuildFrom"),
-                restarted = json.optBoolean("restarted"),
-                lastError = json.optString("lastError"),
-                failures = json.optInt("failures"),
-                retryAt = json.optLong("retryAt"),
-                updatedAt = json.optLong("updatedAt"),
-                digest = json.optString("digest"),
-                entries = entries,
-                arcs = arcsOf(json.optJSONArray("arcs")),
-                summaries = summariesOf(json.optJSONArray("summaries")),
-                state = memoryStateOf(json.optJSONObject("state")),
-                events = eventsOf(json.optJSONArray("events")),
-                scenes = scenesOf(json.optJSONArray("scenes")),
-                attributes = attributesOf(json.optJSONArray("attributes")),
-                entities = entitiesOf(json.optJSONArray("entities")),
-                communities = communitiesOf(json.optJSONObject("communities")),
-                journal = journalOf(json.optJSONArray("journal")),
-                forgotten = buildList {
-                    val rows = json.optJSONArray("forgotten")
-                    for (i in 0 until (rows?.length() ?: 0)) {
-                        val topic = rows?.optJSONObject(i)?.optString("topic").orEmpty()
-                        if (topic.isNotEmpty()) add(topic)
+            },
+            progress = progressOf(json.optJSONObject("progress")),
+            hot = buildMap {
+                val rows = json.optJSONObject("hot")
+                if (rows != null) {
+                    for (key in rows.keys()) {
+                        val value = rows.optDouble(key, 0.0)
+                        if (value > 0.0) put(key, value.toFloat())
                     }
-                },
-                progress = progressOf(json.optJSONObject("progress")),
-                hot = buildMap {
-                    val rows = json.optJSONObject("hot")
-                    if (rows != null) {
-                        for (key in rows.keys()) {
-                            val value = rows.optDouble(key, 0.0)
-                            if (value > 0.0) put(key, value.toFloat())
-                        }
-                    }
-                },
-            )
-        } catch (e: Exception) {
-            null
-        }
+                }
+            },
+        )
     }
 
     /** Removes one entry; the rest of the chat's memory is untouched. */
@@ -1029,17 +1150,40 @@ object AgentClient {
         chatId: String,
         characterId: String,
         entryId: String,
-    ): Boolean =
-        withContext(Dispatchers.IO) {
-            val raw = request(
-                port,
-                "/v1/memory/entries?chatId=" + encoded(chatId) +
-                    "&characterId=" + encoded(characterId) +
-                    "&id=" + encoded(entryId),
-                method = "DELETE",
-            ) ?: return@withContext false
-            runCatching { JSONObject(raw).optBoolean("ok") }.getOrDefault(false)
-        }
+    ): Boolean = callJson(
+        port,
+        "/v1/memory/entries?chatId=" + encoded(chatId) +
+            "&characterId=" + encoded(characterId) +
+            "&id=" + encoded(entryId),
+        method = "DELETE",
+    ) { it.optBoolean("ok") } ?: false
+
+    /**
+     * Rewrites the summary of one archive row. Only the three text fields are writable: the floors
+     * and the id belong to the pass, and an edit that moved a row would leave two stretches
+     * claiming the same floors.
+     */
+    suspend fun editMemoryScene(
+        port: Int,
+        chatId: String,
+        characterId: String,
+        id: String,
+        summary: String,
+        event: String,
+        quote: String,
+    ): Boolean {
+        val payload = JSONObject()
+            .put("chatId", chatId)
+            .put("characterId", characterId)
+            .put("id", id)
+            .put("summary", summary)
+            .put("event", event)
+            .put("quote", quote)
+            .toString()
+        return callJson(port, "/v1/memory/scene", method = "POST", body = payload) {
+            it.optBoolean("ok", false)
+        } ?: false
+    }
 
     /**
      * Clears the memory of deleted chats, two ways.
@@ -1048,16 +1192,12 @@ object AgentClient {
      * be undone by moving the files back. `purge` deletes them outright. Returns files touched and
      * the folder they went to, or null when the call failed.
      */
-    suspend fun memoryCleanOrphans(port: Int, purge: Boolean = false): Pair<Int, String>? =
-        withContext(Dispatchers.IO) {
-            val payload = JSONObject().put("mode", if (purge) "purge" else "trash").toString()
-            val raw = request(port, "/v1/memory/orphans/clean", method = "POST", body = payload)
-                ?: return@withContext null
-            runCatching {
-                val json = JSONObject(raw).takeIf { it.optBoolean("ok") } ?: return@runCatching null
-                json.optInt("moved") to json.optString("folder")
-            }.getOrNull()
+    suspend fun memoryCleanOrphans(port: Int, purge: Boolean = false): Pair<Int, String>? {
+        val payload = JSONObject().put("mode", if (purge) "purge" else "trash").toString()
+        return callJson(port, "/v1/memory/orphans/clean", method = "POST", body = payload) { json ->
+            json.takeIf { it.optBoolean("ok") }?.let { it.optInt("moved") to it.optString("folder") }
         }
+    }
 
     /**
      * Recomputes one chat's circles and stores them, without a model call.
@@ -1066,16 +1206,15 @@ object AgentClient {
      * feature keeps drawing its graph in the old order until the chat happens to be consolidated
      * again. Returns how many circles came out, or null when the call failed.
      */
-    suspend fun memoryRebuildCircles(port: Int, chatId: String, characterId: String): Int? =
-        withContext(Dispatchers.IO) {
-            val payload = JSONObject().apply {
-                put("chatId", chatId)
-                put("characterId", characterId)
-            }.toString()
-            val raw = request(port, "/v1/memory/communities/rebuild", method = "POST", body = payload)
-                ?: return@withContext null
-            runCatching { JSONObject(raw).takeIf { it.optBoolean("ok") }?.optInt("groups") }.getOrNull()
+    suspend fun memoryRebuildCircles(port: Int, chatId: String, characterId: String): Int? {
+        val payload = JSONObject().apply {
+            put("chatId", chatId)
+            put("characterId", characterId)
+        }.toString()
+        return callJson(port, "/v1/memory/communities/rebuild", method = "POST", body = payload) { json ->
+            json.takeIf { it.optBoolean("ok") }?.optInt("groups")
         }
+    }
 
     /**
      * Turns one chat's memory off or on.
@@ -1089,18 +1228,16 @@ object AgentClient {
         chatId: String,
         characterId: String,
         disabled: Boolean,
-    ): Boolean? =
-        withContext(Dispatchers.IO) {
-            val payload = JSONObject().apply {
-                put("chatId", chatId)
-                put("characterId", characterId)
-                put("disabled", disabled)
-            }.toString()
-            val raw = request(port, "/v1/memory/disabled", method = "POST", body = payload)
-                ?: return@withContext null
-            runCatching { JSONObject(raw).takeIf { it.optBoolean("ok") }?.optBoolean("disabled") }
-                .getOrNull()
+    ): Boolean? {
+        val payload = JSONObject().apply {
+            put("chatId", chatId)
+            put("characterId", characterId)
+            put("disabled", disabled)
+        }.toString()
+        return callJson(port, "/v1/memory/disabled", method = "POST", body = payload) { json ->
+            json.takeIf { it.optBoolean("ok") }?.optBoolean("disabled")
         }
+    }
 
     /**
      * Writes a row the reader composed. Returns the id it got, or null when the server turned it
@@ -1113,26 +1250,21 @@ object AgentClient {
         characterId: String,
         text: String,
         cues: List<String>,
-    ): String? =
-        withContext(Dispatchers.IO) {
-            val payload = JSONObject().apply {
-                put("chatId", chatId)
-                put("characterId", characterId)
-                put("text", text)
-                put("cues", JSONArray(cues))
-            }.toString()
-            val raw = request(port, "/v1/memory/entry", method = "POST", body = payload)
-                ?: return@withContext null
-            val json = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext null
-            if (!json.optBoolean("ok")) return@withContext null
-            json.optString("id").ifBlank { null }
+    ): String? {
+        val payload = JSONObject().apply {
+            put("chatId", chatId)
+            put("characterId", characterId)
+            put("text", text)
+            put("cues", JSONArray(cues))
+        }.toString()
+        return callJson(port, "/v1/memory/entry", method = "POST", body = payload) { json ->
+            if (!json.optBoolean("ok")) null else json.optString("id").ifBlank { null }
         }
+    }
 
-    /** Holds one row still, or lets it go. A pinned row survives every later pass. */
     /** How much of a chat is vectorised, and whether a run is under way right now. */
     data class WarmStatus(val running: Boolean, val filled: Int, val total: Int)
 
-    /** Starts building one chat's index. Returns as soon as the job is accepted, not when it ends. */
     /**
      * Starts an index build. [force] drops the vectors this chat already has first, which is what
      * the rebuild action is asking for: without it the pass finds every sentence cached
@@ -1143,38 +1275,31 @@ object AgentClient {
         chatId: String,
         characterId: String,
         force: Boolean = false,
-    ): Boolean =
-        withContext(Dispatchers.IO) {
-            val payload = JSONObject().apply {
-                put("chatId", chatId)
-                put("characterId", characterId)
-                if (force) put("force", true)
-            }.toString()
-            val raw = request(port, "/v1/memory/warm", method = "POST", body = payload)
-                ?: return@withContext false
-            runCatching { JSONObject(raw).optBoolean("ok") }.getOrDefault(false)
-        }
+    ): Boolean {
+        val payload = JSONObject().apply {
+            put("chatId", chatId)
+            put("characterId", characterId)
+            if (force) put("force", true)
+        }.toString()
+        return callJson(port, "/v1/memory/warm", method = "POST", body = payload) {
+            it.optBoolean("ok")
+        } ?: false
+    }
 
     suspend fun memoryWarmStatus(
         port: Int,
         chatId: String,
         characterId: String,
-    ): WarmStatus? =
-        withContext(Dispatchers.IO) {
-            val raw = request(
-                port,
-                "/v1/memory/warm?chatId=" + encoded(chatId) +
-                    "&characterId=" + encoded(characterId),
-            ) ?: return@withContext null
-            runCatching {
-                val json = JSONObject(raw)
-                WarmStatus(
-                    running = json.optBoolean("running", false),
-                    filled = json.optInt("filled", 0),
-                    total = json.optInt("total", 0),
-                )
-            }.getOrNull()
-        }
+    ): WarmStatus? = callJson(
+        port,
+        "/v1/memory/warm?chatId=" + encoded(chatId) + "&characterId=" + encoded(characterId),
+    ) { json ->
+        WarmStatus(
+            running = json.optBoolean("running", false),
+            filled = json.optInt("filled", 0),
+            total = json.optInt("total", 0),
+        )
+    }
 
     /**
      * One memory job the runtime reports as running.
@@ -1198,31 +1323,28 @@ object AgentClient {
     )
 
     /** Every memory job in flight, or null when the service cannot answer. */
-    suspend fun memoryTasks(port: Int): List<MemoryTask>? = withContext(Dispatchers.IO) {
-        val raw = request(port, "/v1/memory/tasks") ?: return@withContext null
-        runCatching {
-            val array = JSONObject(raw).optJSONArray("tasks") ?: return@runCatching emptyList()
-            buildList {
-                for (index in 0 until array.length()) {
-                    val row = array.optJSONObject(index) ?: continue
-                    add(
-                        MemoryTask(
-                            kind = row.optString("kind"),
-                            chatId = row.optString("chatId"),
-                            characterId = row.optString("characterId"),
-                            phase = row.optString("phase"),
-                            batch = row.optInt("batch"),
-                            from = row.optInt("from", -1),
-                            to = row.optInt("to", -1),
-                            count = row.optInt("count"),
-                            done = row.optInt("done"),
-                            total = row.optInt("total"),
-                            startedAt = row.optLong("startedAt"),
-                        ),
-                    )
-                }
+    suspend fun memoryTasks(port: Int): List<MemoryTask>? = callJson(port, "/v1/memory/tasks") { json ->
+        val array = json.optJSONArray("tasks") ?: return@callJson emptyList()
+        buildList {
+            for (index in 0 until array.length()) {
+                val row = array.optJSONObject(index) ?: continue
+                add(
+                    MemoryTask(
+                        kind = row.optString("kind"),
+                        chatId = row.optString("chatId"),
+                        characterId = row.optString("characterId"),
+                        phase = row.optString("phase"),
+                        batch = row.optInt("batch"),
+                        from = row.optInt("from", -1),
+                        to = row.optInt("to", -1),
+                        count = row.optInt("count"),
+                        done = row.optInt("done"),
+                        total = row.optInt("total"),
+                        startedAt = row.optLong("startedAt"),
+                    ),
+                )
             }
-        }.getOrNull()
+        }
     }
 
     /**
@@ -1239,60 +1361,55 @@ object AgentClient {
         val currentTotal: Int = 0,
     )
 
-    suspend fun memoryWarmOverview(port: Int): WarmOverview? =
-        withContext(Dispatchers.IO) {
-            val raw = request(port, "/v1/memory/warm") ?: return@withContext null
-            runCatching {
-                val json = JSONObject(raw)
-                val chats = json.optJSONArray("chats") ?: JSONArray()
-                var pending = 0
-                for (index in 0 until chats.length()) {
-                    val row = chats.optJSONObject(index) ?: continue
-                    if (!row.optBoolean("indexed", true)) pending += 1
-                }
-                val current = json.optJSONObject("current")
-                WarmOverview(
-                    pending = pending,
-                    running = json.optBoolean("running", false),
-                    queued = json.optInt("queued", 0),
-                    currentTitle = current?.optString("characterId", "") ?: "",
-                    currentFilled = current?.optInt("filled", 0) ?: 0,
-                    currentTotal = current?.optInt("total", 0) ?: 0,
-                )
-            }.getOrNull()
+    suspend fun memoryWarmOverview(port: Int): WarmOverview? = callJson(port, "/v1/memory/warm") { json ->
+        val chats = json.optJSONArray("chats") ?: JSONArray()
+        var pending = 0
+        for (index in 0 until chats.length()) {
+            val row = chats.optJSONObject(index) ?: continue
+            if (!row.optBoolean("indexed", true)) pending += 1
+        }
+        val current = json.optJSONObject("current")
+        WarmOverview(
+            pending = pending,
+            running = json.optBoolean("running", false),
+            queued = json.optInt("queued", 0),
+            currentTitle = current?.optString("characterId", "") ?: "",
+            currentFilled = current?.optInt("filled", 0) ?: 0,
+            currentTotal = current?.optInt("total", 0) ?: 0,
+        )
+    }
+
+    /**
+     * Queues every chat that has no vectors yet.
+     *
+     * Null means the request did not arrive: zero is a real answer ("nothing to build") and
+     * reporting the two the same way told the reader the work was already done when in fact the
+     * service never heard the request.
+     */
+    suspend fun startMemoryWarmAll(port: Int): Int? =
+        callJson(port, "/v1/memory/warm", method = "POST", body = "{\"all\":true}") { json ->
+            json.optInt("queued", 0)
         }
 
-    /** Queues every chat that has no vectors yet. Returns how many went into the queue. */
-    suspend fun startMemoryWarmAll(port: Int): Int =
-        withContext(Dispatchers.IO) {
-            val raw = request(port, "/v1/memory/warm", method = "POST", body = "{\"all\":true}")
-                ?: return@withContext 0
-            runCatching { JSONObject(raw).optInt("queued", 0) }.getOrDefault(0)
-        }
-
+    /** Holds one row still, or lets it go. A pinned row survives every later pass. */
     suspend fun memoryPin(
         port: Int,
         chatId: String,
         characterId: String,
         entryId: String,
         pinned: Boolean,
-    ): Boolean =
-        withContext(Dispatchers.IO) {
-            val payload = JSONObject().apply {
-                put("chatId", chatId)
-                put("characterId", characterId)
-                put("id", entryId)
-                put("pinned", pinned)
-            }.toString()
-            val raw = request(port, "/v1/memory/pin", method = "POST", body = payload)
-                ?: return@withContext false
-            runCatching { JSONObject(raw).optBoolean("ok") }.getOrDefault(false)
-        }
+    ): Boolean {
+        val payload = JSONObject().apply {
+            put("chatId", chatId)
+            put("characterId", characterId)
+            put("id", entryId)
+            put("pinned", pinned)
+        }.toString()
+        return callJson(port, "/v1/memory/pin", method = "POST", body = payload) {
+            it.optBoolean("ok")
+        } ?: false
+    }
 
-    /**
-     * Forgets a topic. Returns how many rows went, or null when nothing matched, so the caller can
-     * say which of the two happened instead of reporting a silent success.
-     */
     /**
      * Marks one row settled, or puts it back as a hanging question.
      *
@@ -1306,35 +1423,35 @@ object AgentClient {
         characterId: String,
         entryId: String,
         open: Boolean,
-    ): Boolean =
-        withContext(Dispatchers.IO) {
-            val payload = JSONObject().apply {
-                put("chatId", chatId)
-                put("characterId", characterId)
-                put("id", entryId)
-                put("open", open)
-            }.toString()
-            val raw = request(port, "/v1/memory/settle", method = "POST", body = payload)
-                ?: return@withContext false
-            runCatching { JSONObject(raw).optBoolean("ok") }.getOrDefault(false)
-        }
+    ): Boolean {
+        val payload = JSONObject().apply {
+            put("chatId", chatId)
+            put("characterId", characterId)
+            put("id", entryId)
+            put("open", open)
+        }.toString()
+        return callJson(port, "/v1/memory/settle", method = "POST", body = payload) {
+            it.optBoolean("ok")
+        } ?: false
+    }
 
+    /**
+     * Forgets a topic. Returns how many rows went, or null when nothing matched, so the caller can
+     * say which of the two happened instead of reporting a silent success.
+     */
     suspend fun memoryForget(
         port: Int,
         chatId: String,
         characterId: String,
         topic: String,
-    ): Int? =
-        withContext(Dispatchers.IO) {
-            val payload = JSONObject().apply {
-                put("chatId", chatId)
-                put("characterId", characterId)
-                put("topic", topic)
-            }.toString()
-            val raw = request(port, "/v1/memory/forget", method = "POST", body = payload)
-                ?: return@withContext null
-            val json = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext null
-            if (!json.optBoolean("ok")) return@withContext null
+    ): Int? {
+        val payload = JSONObject().apply {
+            put("chatId", chatId)
+            put("characterId", characterId)
+            put("topic", topic)
+        }.toString()
+        return callJson(port, "/v1/memory/forget", method = "POST", body = payload) { json ->
+            if (!json.optBoolean("ok")) return@callJson null
             val removed = json.optJSONObject("removed")
             (removed?.optInt("entries") ?: 0) + (removed?.optInt("attributes") ?: 0) +
                 (removed?.optInt("events") ?: 0) + (removed?.optInt("scenes") ?: 0) +
@@ -1342,6 +1459,7 @@ object AgentClient {
                 // not removed the name from what the model is told.
                 (removed?.optInt("units") ?: 0)
         }
+    }
 
     /**
      * What the last undo did: the one-line summary, or the reason there is nothing to say.
@@ -1353,33 +1471,33 @@ object AgentClient {
     data class MemoryUndo(val summary: String = "", val stale: Boolean = false)
 
     /** Takes the last change back. Null when the call itself failed. */
-    suspend fun memoryUndo(port: Int, chatId: String, characterId: String): MemoryUndo? =
-        withContext(Dispatchers.IO) {
-            val payload = JSONObject().apply {
-                put("chatId", chatId)
-                put("characterId", characterId)
-            }.toString()
-            val raw = request(port, "/v1/memory/undo", method = "POST", body = payload)
-                ?: return@withContext null
-            val json = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext null
-            if (json.optString("error") == "stale_undo") {
-                return@withContext MemoryUndo(stale = true)
+    suspend fun memoryUndo(port: Int, chatId: String, characterId: String): MemoryUndo? {
+        val payload = JSONObject().apply {
+            put("chatId", chatId)
+            put("characterId", characterId)
+        }.toString()
+        return callJson(port, "/v1/memory/undo", method = "POST", body = payload) { json ->
+            when {
+                json.optString("error") == "stale_undo" -> MemoryUndo(stale = true)
+                !json.optBoolean("ok") -> MemoryUndo()
+                else -> MemoryUndo(json.optJSONObject("undone")?.optString("summary").orEmpty())
             }
-            if (!json.optBoolean("ok")) return@withContext MemoryUndo()
-            MemoryUndo(json.optJSONObject("undone")?.optString("summary").orEmpty())
         }
+    }
 
     /** Forgets one chat: entries, digest, state units and watermark all reset. */
-    suspend fun memoryClearChat(port: Int, chatId: String, characterId: String): Boolean =
-        withContext(Dispatchers.IO) {
-            val raw = request(
-                port,
-                "/v1/memory/chat?chatId=" + encoded(chatId) +
-                    "&characterId=" + encoded(characterId),
-                method = "DELETE",
-            ) ?: return@withContext false
-            runCatching { JSONObject(raw).optBoolean("ok") }.getOrDefault(false)
-        }
+    suspend fun memoryClearChat(port: Int, chatId: String, characterId: String): Boolean = callJson(
+        port,
+        "/v1/memory/chat?chatId=" + encoded(chatId) + "&characterId=" + encoded(characterId),
+        method = "DELETE",
+    ) { it.optBoolean("ok") } ?: false
+
+    /** Asks the pass reading this chat to stop at its next batch. */
+    suspend fun memoryStop(port: Int, chatId: String, characterId: String): Boolean = callJson(
+        port,
+        "/v1/memory/stop?chatId=" + encoded(chatId) + "&characterId=" + encoded(characterId),
+        method = "POST",
+    ) { it.optBoolean("ok") } ?: false
 
     /**
      * Rewinds one archive and starts the reading that applies the current prompt.
@@ -1390,18 +1508,16 @@ object AgentClient {
      * `null` means the service itself did not answer.
      */
     suspend fun memoryRebuild(port: Int, chatId: String, characterId: String): RebuildOutcome? =
-        withContext(Dispatchers.IO) {
-            val (code, raw) = requestWithStatus(
-                port,
-                "/v1/memory/rebuild?chatId=" + encoded(chatId) +
-                    "&characterId=" + encoded(characterId),
-                method = "POST",
-                // The runtime's own check of the model runs before it answers, and a model that
-                // has to time out costs a wait. Four seconds cut that check off and reported a
-                // refusal that never happened.
-                timeoutMs = 15000,
-            ) ?: return@withContext null
-            val json = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext null
+        callAnswer(
+            port,
+            "/v1/memory/rebuild?chatId=" + encoded(chatId) +
+                "&characterId=" + encoded(characterId),
+            method = "POST",
+            // The runtime's own check of the model runs before it answers, and a model that
+            // has to time out costs a wait. Four seconds cut that check off and reported a
+            // refusal that never happened.
+            timeoutMs = 15000,
+        ) { code, json ->
             RebuildOutcome(
                 started = code in 200..299 && json.optBoolean("ok", false),
                 detail = json.optString("detail").orEmpty(),
@@ -1412,10 +1528,6 @@ object AgentClient {
     data class RebuildOutcome(val started: Boolean, val detail: String)
 
     /**
-     * The chat turns behind one stored row. Returns null when the service is down, so the caller
-     * can say so instead of showing an empty reader.
-     */
-    /**
      * One question against the excerpt search, under the same settings the prompt uses: the people
      * on stage and the place the scene stands in decide the boost. Null when the service is down.
      */
@@ -1424,28 +1536,21 @@ object AgentClient {
         chatId: String,
         characterId: String,
         query: String,
-    ): MemorySearch? =
-        withContext(Dispatchers.IO) {
-            val raw = request(
-                port,
-                "/v1/memory/search?chatId=" + encoded(chatId) +
-                    "&characterId=" + encoded(characterId) +
-                    "&q=" + encoded(query),
-            ) ?: return@withContext null
-            try {
-                val json = JSONObject(raw)
-                if (!json.optBoolean("ok", false)) return@withContext null
-                val linesAt = json.optJSONArray("lines") ?: JSONArray()
-                val peopleAt = json.optJSONArray("people") ?: JSONArray()
-                MemorySearch(
-                    lines = buildList { for (i in 0 until linesAt.length()) add(linesAt.optString(i)) },
-                    people = buildList { for (i in 0 until peopleAt.length()) add(peopleAt.optString(i)) },
-                    place = json.optString("place"),
-                )
-            } catch (e: Exception) {
-                null
-            }
-        }
+    ): MemorySearch? = callJson(
+        port,
+        "/v1/memory/search?chatId=" + encoded(chatId) +
+            "&characterId=" + encoded(characterId) +
+            "&q=" + encoded(query),
+    ) { json ->
+        if (!json.optBoolean("ok", false)) return@callJson null
+        val linesAt = json.optJSONArray("lines") ?: JSONArray()
+        val peopleAt = json.optJSONArray("people") ?: JSONArray()
+        MemorySearch(
+            lines = buildList { for (i in 0 until linesAt.length()) add(linesAt.optString(i)) },
+            people = buildList { for (i in 0 until peopleAt.length()) add(peopleAt.optString(i)) },
+            place = json.optString("place"),
+        )
+    }
 
     /** The excerpt lines one question reached, and the scene the ranking assumed. */
     data class MemorySearch(
@@ -1453,6 +1558,36 @@ object AgentClient {
         val people: List<String>,
         val place: String,
     )
+
+    /** The block a generation would carry for one question, built the same way the hook builds it. */
+    data class MemoryPreview(
+        val block: String,
+        val chars: Int,
+        val excerpts: Int,
+        val entries: Int,
+        val budget: Int,
+    )
+
+    suspend fun memoryPreview(
+        port: Int,
+        chatId: String,
+        characterId: String,
+        query: String,
+    ): MemoryPreview? = callJson(
+        port,
+        "/v1/memory/preview?chatId=" + encoded(chatId) +
+            "&characterId=" + encoded(characterId) +
+            "&q=" + encoded(query),
+    ) { json ->
+        if (!json.optBoolean("ok", false)) return@callJson null
+        MemoryPreview(
+            block = json.optString("block"),
+            chars = json.optInt("chars"),
+            excerpts = json.optInt("excerpts"),
+            entries = json.optInt("entries"),
+            budget = json.optInt("budget"),
+        )
+    }
 
     /**
      * Quote a few turns of this chat and count how many the excerpt search finds again. Runs in
@@ -1463,62 +1598,52 @@ object AgentClient {
         chatId: String,
         characterId: String,
         count: Int = 20,
-    ): ProbeResult? =
-        withContext(Dispatchers.IO) {
-            val raw = request(
-                port,
-                "/v1/memory/probe?chatId=" + encoded(chatId) +
-                    "&characterId=" + encoded(characterId) +
-                    "&count=" + count,
-            ) ?: return@withContext null
-            try {
-                val json = JSONObject(raw)
-                if (!json.optBoolean("ok", false)) return@withContext null
-                ProbeResult(
-                    checked = json.optInt("checked"),
-                    hits = json.optInt("hits"),
-                    limit = json.optInt("limit", 6),
-                    rate = json.optInt("rate"),
-                    reason = json.optString("reason"),
-                )
-            } catch (e: Exception) {
-                null
-            }
-        }
+    ): ProbeResult? = callJson(
+        port,
+        "/v1/memory/probe?chatId=" + encoded(chatId) +
+            "&characterId=" + encoded(characterId) +
+            "&count=" + count,
+    ) { json ->
+        if (!json.optBoolean("ok", false)) return@callJson null
+        ProbeResult(
+            checked = json.optInt("checked"),
+            hits = json.optInt("hits"),
+            limit = json.optInt("limit", 6),
+            rate = json.optInt("rate"),
+            reason = json.optString("reason"),
+        )
+    }
 
+    /**
+     * The chat turns behind one stored row. Returns null when the service is down, so the caller
+     * can say so instead of showing an empty reader.
+     */
     suspend fun memorySources(
         port: Int,
         chatId: String,
         characterId: String,
         from: Int,
         to: Int,
-    ): List<SourceTurn>? =
-        withContext(Dispatchers.IO) {
-            val raw = request(
-                port,
-                "/v1/memory/sources?chatId=" + encoded(chatId) +
-                    "&characterId=" + encoded(characterId) +
-                    "&from=" + from +
-                    "&to=" + to,
-            ) ?: return@withContext null
-            try {
-                val json = JSONObject(raw)
-                if (!json.optBoolean("ok", false)) return@withContext null
-                val arr = json.optJSONArray("messages") ?: JSONArray()
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        val row = arr.getJSONObject(i)
-                        add(
-                            SourceTurn(
-                                index = row.optInt("index"),
-                                speaker = row.optString("speaker"),
-                                text = row.optString("text"),
-                            ),
-                        )
-                    }
-                }
-            } catch (e: Exception) {
-                null
+    ): List<SourceTurn>? = callJson(
+        port,
+        "/v1/memory/sources?chatId=" + encoded(chatId) +
+            "&characterId=" + encoded(characterId) +
+            "&from=" + from +
+            "&to=" + to,
+    ) { json ->
+        if (!json.optBoolean("ok", false)) return@callJson null
+        val arr = json.optJSONArray("messages") ?: JSONArray()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val row = arr.getJSONObject(i)
+                add(
+                    SourceTurn(
+                        index = row.optInt("index"),
+                        speaker = row.optString("speaker"),
+                        text = row.optString("text"),
+                    ),
+                )
             }
         }
+    }
 }

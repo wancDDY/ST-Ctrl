@@ -44,7 +44,7 @@ class LibrarySafetyTest {
         val root = tempDir()
         val charsDir = tempDir()
         File(File(charsDir, "Seraphina"), "anger.png").apply {
-            parentFile.mkdirs()
+            parentFile?.mkdirs()
             writeText("a")
         }
         // Same name as a default card, but one version is the reader's import.
@@ -62,7 +62,7 @@ class LibrarySafetyTest {
         val root = tempDir()
         val charsDir = tempDir()
         File(File(charsDir, "Seraphina"), "anger.png").apply {
-            parentFile.mkdirs()
+            parentFile?.mkdirs()
             writeText("a")
         }
         val pure = folder(root, "p", "anger")

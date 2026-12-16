@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tavern.app.console.FileItem
 import com.tavern.app.console.FileManager
+import com.tavern.app.console.components.AppAlertDialog
 import com.tavern.app.console.components.DialogConfirmButton
 import com.tavern.app.console.components.DialogDismissButton
 import com.tavern.app.console.theme.AppAlpha
@@ -491,7 +492,10 @@ fun VirtualizedEditor(item: FileItem, fm: FileManager, accent: Color, onClose: (
                     items(lineStarts.size, key = { it }) { idx ->
                         val s = lineStarts[idx]; val e = if (idx + 1 < lineStarts.size) lineStarts[idx + 1] - 1 else txt.length
                         val line = if (e > s) txt.substring(s, e) else ""
-                        Row(Modifier.fillMaxWidth().animateItem()) {
+                        // No placement animation: this list re-lays out on every keystroke that
+                        // wraps a line, and a line that slid to its new position for 200ms left
+                        // the caret looking like it was drifting away from the text.
+                        Row(Modifier.fillMaxWidth()) {
                             Text("${idx + 1}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = muted, textAlign = TextAlign.End,
                                 modifier = Modifier.width(32.dp).padding(end = 4.dp, top = 4.dp))
                             Box(Modifier.width(1.dp).height(lineH).background(muted.copy(alpha = AppAlpha.tint)))
@@ -508,7 +512,7 @@ fun VirtualizedEditor(item: FileItem, fm: FileManager, accent: Color, onClose: (
     // Exit / preview confirmation dialog
     if (showExitDialog) {
         val isPreview = exitReason == "preview"
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { showExitDialog = false },
             title = { Text("未保存的修改", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface) },
             text = { Text("存在未保存的修改，退出后将丢失这些更改。", color = muted) },

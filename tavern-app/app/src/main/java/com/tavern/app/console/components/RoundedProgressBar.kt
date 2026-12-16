@@ -15,7 +15,7 @@ import com.tavern.app.console.theme.LocalAppColors
 import androidx.compose.ui.unit.Dp
 
 /** A progress bar with fully rounded ends (pill shape).
- *  Pass [progress] 0..1 for determinate, or null for indeterminate pulse. */
+ *  Pass [progress] 0..1 for determinate, or null for an indeterminate sweep. */
 @Composable
 fun RoundedProgressBar(
     modifier: Modifier = Modifier,
@@ -27,9 +27,12 @@ fun RoundedProgressBar(
     val radius = height / 2
 
     if (progress != null) {
+        // Linear and short: a percentage is a fact, not a movement. Easing it would make the bar
+        // arrive before the number does, and a spring would overshoot into a value that was never
+        // reported.
         val animated by animateFloatAsState(
             targetValue = progress.coerceIn(0f, 1f),
-            animationSpec = tween(300)
+            animationSpec = tween(240, easing = LinearEasing)
         )
         Box(
             modifier = modifier
@@ -46,27 +49,32 @@ fun RoundedProgressBar(
             )
         }
     } else {
+        // A segment travelling across the track, not a bar that grows and shrinks: the latter
+        // reverses direction twice a second and reads as the control bouncing rather than as work
+        // in progress. The track is measured so the segment can start fully off one edge.
         val infinite = rememberInfiniteTransition(label = "indeterminate")
-        val widthFraction by infinite.animateFloat(
-            initialValue = 0.3f,
+        val shift by infinite.animateFloat(
+            initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
-                animation = tween(700),
-                repeatMode = RepeatMode.Reverse
+                animation = tween(1200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
             ),
-            label = "pulse"
+            label = "sweep"
         )
-        Box(
+        BoxWithConstraints(
             modifier = modifier
                 .height(height)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(radius))
                 .background(trackColor)
         ) {
+            val segment = maxWidth * 0.35f
             Box(
                 modifier = Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(widthFraction)
+                    .height(height)
+                    .width(segment)
+                    .offset(x = (maxWidth - segment) * shift)
                     .background(color)
             )
         }

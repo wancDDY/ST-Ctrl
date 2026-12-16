@@ -3,7 +3,6 @@ package com.tavern.app.console.pages
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,15 +16,18 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import com.tavern.app.console.OptMode
 import com.tavern.app.console.SettingsState
+import com.tavern.app.console.TabScrollRequest
 import com.tavern.app.console.ThemeState
 import com.tavern.app.console.components.ListGroup
 import com.tavern.app.console.components.SectionLabel
@@ -36,6 +38,11 @@ import com.tavern.app.console.theme.rowPressable
 import com.tavern.app.console.theme.AppSpacing
 import com.tavern.app.console.theme.LocalAppColors
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 
 @Composable
@@ -43,6 +50,23 @@ fun SettingsScreen(
     onNavigate: (String) -> Unit = {}
 ) {
     val ctx = LocalContext.current
+    var notifyOn by remember { mutableStateOf(SettingsState.notifyGenerationEnd()) }
+    // Read on resume: the permission is granted on a system page, so it can change while this
+    // screen is off-screen and the row has to follow it back.
+    var notifyGranted by remember {
+        mutableStateOf(com.tavern.app.update.PeriodicUpdateChecker.hasNotificationPermission(ctx))
+    }
+    val notifyLifecycle = LocalLifecycleOwner.current
+    DisposableEffect(notifyLifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                notifyGranted =
+                    com.tavern.app.update.PeriodicUpdateChecker.hasNotificationPermission(ctx)
+            }
+        }
+        notifyLifecycle.lifecycle.addObserver(observer)
+        onDispose { notifyLifecycle.lifecycle.removeObserver(observer) }
+    }
     val scope = rememberCoroutineScope()
     val isDark by ThemeState.isDarkMode.collectAsState()
     val appColors = LocalAppColors.current
@@ -65,7 +89,19 @@ fun SettingsScreen(
     }
     val thermal = SettingsState.thermalLabel()
 
+
     val pageScroll = rememberScrollState()
+    // A second tap on the tab that is already open returns the page to the top, the same
+    // gesture every other tab bar answers.
+    val scrollRequest by TabScrollRequest.route.collectAsState()
+    LaunchedEffect(scrollRequest) {
+        if (scrollRequest == "settings") {
+            // Consumed after the scroll, not before: the request is this effect's key, and
+            // clearing it first restarts the effect and cancels the animation it just started.
+            pageScroll.animateScrollTo(0)
+            TabScrollRequest.consume()
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(bg)) {
         // Rows are full-bleed and carry their own gutter, so a section reads as a
@@ -81,16 +117,18 @@ fun SettingsScreen(
             }
             SectionLabel("外观")
             ListGroup {
+                // Named for what the switch does, not for a category it might belong to: the
+                // setting has two states, and a title reading "theme mode" promised a choice of
+                // modes that this build does not offer.
                 SettingsEntry(
-                    title = "主题模式",
-                    subtitle = if (isDark) "深色模式" else "浅色模式",
+                    title = "深色模式",
                     onClick = { scope.launch { ThemeState.toggle(ctx) } },
                     checked = isDark,
                     onCheckedChange = { scope.launch { ThemeState.toggle(ctx) } }
                 )
             }
 
-            SectionLabel("核心")
+            SectionLabel("优化")
             ListGroup {
                 SettingsEntry(
                     title = "核心优化",
@@ -102,6 +140,27 @@ fun SettingsScreen(
                         "、${SettingsState.maxOldSpaceMb()}MB、${SettingsState.uvPoolSize()}线程、$renderBudget" +
                         if (thermal != "正常") "、$thermal" else "",
                     onClick = { onNavigate("settings_perf") }
+                )
+                // A switch rather than a page: the only thing left to choose is whether to be
+                // told, and a page for one switch made the choice look more involved than it is.
+                // When the system permission is missing the row says so and leads to the page
+                // that can grant it, because a switch that cannot post would look broken.
+                SettingsEntry(
+                    title = "回复提醒",
+                    subtitle = if (notifyGranted) {
+                        "开启后将在回复写完或中途中断时震动提醒"
+                    } else {
+                        "通知权限未开启，点此设置"
+                    },
+                    checked = notifyOn,
+                    onCheckedChange = {
+                        notifyOn = it
+                        SettingsState.setNotifyGenerationEnd(ctx, it)
+                        if (it && !notifyGranted) openNotificationSettings(ctx)
+                    },
+                    onClick = {
+                        if (!notifyGranted) openNotificationSettings(ctx)
+                    }
                 )
             }
 
@@ -122,29 +181,13 @@ fun SettingsScreen(
 }
 
 /**
- * One block of settings rows: full width on the surface, no container of its own.
- * Rounded inset cards are what made a plain list read as a wall of separate
- * objects; the platform's own settings are rows on a surface with hairlines
- * between them.
- */
-@Composable
-internal fun SettingsGroup(content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth(), content = content)
-}
-
-/**
- * Row inside a [SettingsGroup]: title, subtitle and an optional switch. The row
- * opens the sub-page while the switch stays a quick toggle on the overview, so
- * frequent settings never need a push.
- *
- * No leading glyph and no trailing arrow: the subtitle already carries the current
- * value, so an arrow would add an element the reference settings screen does without.
- */
-/**
  * One settings row. The second line is reserved for the row's own value — a live state, a
  * measurement, the current tier — because a list where every row carries a sentence of prose
  * reads as a page of paragraphs with switches in it, and the value the reader came for gets
  * lost among them. A row that only needs a name passes no subtitle.
+ *
+ * No leading glyph and no trailing arrow: the subtitle already carries the current value, so an
+ * arrow would add an element the reference settings screen does without.
  */
 @Composable
 private fun SettingsEntry(
