@@ -275,39 +275,26 @@ object CoreUpdater {
                 throw Exception("运行时补丁目标不存在：$path")
             }
             val original = file.readText()
-            // A package packed by this project already carries the patches of its own build.
-            // Re-applying the current manifest on top of a different generation produced both
-            // kinds of damage: an anchor that no longer exists, and a second copy of a
-            // declaration that was already there.
-            if (packageAlreadyPatched(original)) continue
-            if (
-                original.contains(new)
-                || original.contains(new.replace("\n", "\r\n"))
-            ) {
-                continue
-            }
-            val oldCandidates = listOf(old, old.replace("\n", "\r\n"))
-            val newCandidates = listOf(new, new.replace("\n", "\r\n"))
-            var matchedIndex = -1
-            for (candidateIndex in oldCandidates.indices) {
-                if (original.contains(oldCandidates[candidateIndex])) {
-                    matchedIndex = candidateIndex
-                    break
+            val result = applyBundledPatch(
+                original,
+                old,
+                new,
+                patch.optBoolean("applyToPatched", false),
+            )
+            when (result.outcome) {
+                BundledPatchOutcome.APPLIED -> file.writeText(result.text)
+                BundledPatchOutcome.SKIPPED -> {}
+                BundledPatchOutcome.ANCHOR_MISSING -> {
+                    // A package this project built already carries the patches that existed when it
+                    // was packed. An opted-in fork patch that no longer matches is skipped rather
+                    // than making every launch fail.
+                    if (packageAlreadyPatched(original)) {
+                        Log.w(TAG, "Skipped mismatched fork patch: $path (${index + 1})")
+                    } else {
+                        throw Exception("运行时补丁锚点不匹配：$path（第 ${index + 1} 条）")
+                    }
                 }
             }
-            if (matchedIndex < 0) {
-                // A package this project built already carries the patches that existed when it
-                // was packed, and the notice line is the proof. Failing here made every update to
-                // a core older than the app's own patch set impossible: the anchors of patches
-                // added since are gone, so the package could never be installed.
-                throw Exception("运行时补丁锚点不匹配：$path（第 ${index + 1} 条）")
-            }
-            file.writeText(
-                original.replaceFirst(
-                    oldCandidates[matchedIndex],
-                    newCandidates[matchedIndex]
-                )
-            )
         }
         Log.i(TAG, "Applied ${patches.length()} runtime core patches")
     }
@@ -324,3 +311,49 @@ internal const val MODIFICATION_NOTICE = "Modified by ST-Ctrl for Android"
 
 /** True when a file already carries this project's rewrite notice. */
 internal fun packageAlreadyPatched(text: String): Boolean = text.contains(MODIFICATION_NOTICE)
+
+/** True when a bundled patch must be skipped: rewritten files skip all but explicitly opted-in patches. */
+internal fun shouldSkipBundledPatch(text: String, applyToPatched: Boolean): Boolean =
+    packageAlreadyPatched(text) && !applyToPatched
+
+internal enum class BundledPatchOutcome { APPLIED, SKIPPED, ANCHOR_MISSING }
+
+internal data class BundledPatchResult(
+    val outcome: BundledPatchOutcome,
+    val text: String,
+)
+
+/**
+ * Applies one bundled patch to text. Rewritten files skip all patches except those that opt in
+ * with applyToPatched. Inserted text follows the line endings of the anchor or the target file.
+ */
+internal fun applyBundledPatch(
+    original: String,
+    old: String,
+    new: String,
+    applyToPatched: Boolean,
+): BundledPatchResult {
+    if (shouldSkipBundledPatch(original, applyToPatched)) {
+        return BundledPatchResult(BundledPatchOutcome.SKIPPED, original)
+    }
+    if (original.contains(new) || original.contains(new.replace("\n", "\r\n"))) {
+        return BundledPatchResult(BundledPatchOutcome.SKIPPED, original)
+    }
+    val oldCandidates = listOf(old, old.replace("\n", "\r\n"))
+    val matchedIndex = oldCandidates.indexOfFirst { original.contains(it) }
+    if (matchedIndex < 0) {
+        return BundledPatchResult(BundledPatchOutcome.ANCHOR_MISSING, original)
+    }
+    val oldText = oldCandidates[matchedIndex]
+    val newCandidates = listOf(new, new.replace("\n", "\r\n"))
+    val newText = when {
+        oldText.contains("\r\n") -> newCandidates[1]
+        oldText.contains("\n") -> newCandidates[0]
+        original.contains("\r\n") -> newCandidates[1]
+        else -> newCandidates[0]
+    }
+    return BundledPatchResult(
+        BundledPatchOutcome.APPLIED,
+        original.replaceFirst(oldText, newText),
+    )
+}
